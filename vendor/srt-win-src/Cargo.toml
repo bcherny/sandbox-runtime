@@ -42,7 +42,6 @@ windows = { version = "0.62.2", features = [
   "Win32_UI_WindowsAndMessaging",
   "Win32_System_Registry",
 ] }
-sha2 = "0.11"
 # `bundled` compiles the sqlite3 amalgamation via `cc` — works
 # on the Windows runner (MSVC). NOTE: this means
 # `cargo check --target x86_64-pc-windows-msvc` from a

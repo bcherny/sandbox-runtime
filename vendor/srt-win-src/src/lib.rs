@@ -21,7 +21,6 @@ pub mod token;
 pub mod winsta;
 
 pub mod acl;
-pub mod fence;
 pub mod state_db;
 
 pub mod dpapi;

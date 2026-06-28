@@ -363,7 +363,7 @@ struct PerExecRestore {
 impl Drop for PerExecRestore {
     fn drop(&mut self) {
         use srt_win::state_db;
-        let (failed, err) = match state_db::with_init_lock(self.holder, None, false, |db| {
+        let (failed, err) = match state_db::with_init_lock(self.holder, false, |db| {
             db.release_aces(&self.sandbox_sid, state_db::KIND_DENY)
         }) {
             Ok(((_, failed), _)) => (failed, None),
@@ -657,10 +657,9 @@ fn run() -> anyhow::Result<()> {
             for (p, e) in &bad_inputs {
                 eprintln!("srt-win: skipped: \'{p}\': {e}");
             }
-            let ((witnesses, failed), report) =
-                state_db::with_init_lock(holder, None, false, |db| {
-                    db.apply_aces(&sandbox_user_sid, &targets)
-                })?;
+            let ((witnesses, failed), report) = state_db::with_init_lock(holder, false, |db| {
+                db.apply_aces(&sandbox_user_sid, &targets)
+            })?;
             let fresh = witnesses.iter().filter(|w| !w.already).count();
             eprintln!(
                 "srt-win: acl stamp (deny-ace) — {} target(s) → {} \
@@ -721,10 +720,9 @@ fn run() -> anyhow::Result<()> {
             for (p, e) in &bad_inputs {
                 eprintln!("srt-win: skipped: \'{p}\': {e}");
             }
-            let ((witnesses, failed), report) =
-                state_db::with_init_lock(holder, None, false, |db| {
-                    db.apply_aces(&sandbox_user_sid, &targets)
-                })?;
+            let ((witnesses, failed), report) = state_db::with_init_lock(holder, false, |db| {
+                db.apply_aces(&sandbox_user_sid, &targets)
+            })?;
             let fresh = witnesses.iter().filter(|w| !w.already).count();
             eprintln!(
                 "srt-win: acl grant — {} path(s) ({} fresh, {} \
@@ -772,10 +770,9 @@ fn run() -> anyhow::Result<()> {
         } => {
             use srt_win::state_db;
             let holder = state_db::HolderPid(holder_pid);
-            let ((entries, failed), report) =
-                state_db::with_init_lock(holder, None, false, |db| {
-                    db.release_aces(&sandbox_user_sid, state_db::KIND_GRANT)
-                })?;
+            let ((entries, failed), report) = state_db::with_init_lock(holder, false, |db| {
+                db.release_aces(&sandbox_user_sid, state_db::KIND_GRANT)
+            })?;
             eprintln!(
                 "srt-win: acl revoke — {} path(s){}; recovery \
                  revoked {} orphan grant(s)",
@@ -815,10 +812,9 @@ fn run() -> anyhow::Result<()> {
             // parent-FDC) via walk-and-filter.
             use srt_win::state_db;
             let holder = state_db::HolderPid(holder_pid);
-            let ((entries, failed), report) =
-                state_db::with_init_lock(holder, None, false, |db| {
-                    db.release_aces(&sandbox_user_sid, state_db::KIND_DENY)
-                })?;
+            let ((entries, failed), report) = state_db::with_init_lock(holder, false, |db| {
+                db.release_aces(&sandbox_user_sid, state_db::KIND_DENY)
+            })?;
             eprintln!(
                 "srt-win: acl restore (deny-ace) — {} ACE(s){}; \
                  recovery revoked {} orphan ACE(s)",
@@ -855,12 +851,10 @@ fn run() -> anyhow::Result<()> {
             use srt_win::state_db;
             // recover only runs crash-recovery (holder-agnostic);
             // the holder PID is irrelevant, pass our own.
-            let ((), report) = state_db::with_init_lock(
-                state_db::HolderPid(std::process::id()),
-                None,
-                force,
-                |_db| Ok(()),
-            )?;
+            let ((), report) =
+                state_db::with_init_lock(state_db::HolderPid(std::process::id()), force, |_db| {
+                    Ok(())
+                })?;
             eprintln!(
                 "srt-win: acl recover — pruned {} dead broker(s), \
                  revoked {} orphan ACE(s)",
@@ -1001,10 +995,9 @@ fn run() -> anyhow::Result<()> {
                     return Err(anyhow!("per-exec --deny-*: '{p}': {e}"));
                 }
                 let n = targets.len();
-                let ((_w, failed), _r) = state_db::with_init_lock(own, None, false, |db| {
-                    db.apply_aces(&sb_sid, &targets)
-                })
-                .context("per-exec deny-ace")?;
+                let ((_w, failed), _r) =
+                    state_db::with_init_lock(own, false, |db| db.apply_aces(&sb_sid, &targets))
+                        .context("per-exec deny-ace")?;
                 if failed > 0 {
                     return Err(anyhow!(
                         "per-exec deny: {failed} of {n} path(s) \

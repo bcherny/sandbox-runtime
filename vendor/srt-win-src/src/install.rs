@@ -130,8 +130,7 @@ pub fn trust_ca(der: &crate::cert_store::CertDer, cred: &SandboxCred) -> Result<
              into the sandbox user's hive failed; CA NOT recorded"
         ));
     }
-    let path = state_db::state_dir()?.join("state.db");
-    let conn = state_db::open_db_at(&path).context("open state DB for CA write")?;
+    let conn = state_db::open_db().context("open state DB for CA write")?;
     state_db::set_ca_cert(&conn, der)
 }
 
@@ -144,6 +143,9 @@ pub fn clear_setup() -> Result<()> {
     if !path.try_exists().unwrap_or(true) {
         return Ok(());
     }
-    let conn = state_db::open_db_at(&path).context("open state DB for setup clear")?;
+    // Route through `open_db()` so a v5-schema DB is renamed away
+    // (the rename-on-mismatch chokepoint) rather than written to
+    // by `open_db_at`'s schema-less write path.
+    let conn = state_db::open_db().context("open state DB for setup clear")?;
     state_db::clear_setup_info(&conn)
 }
