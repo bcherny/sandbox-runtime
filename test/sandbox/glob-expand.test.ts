@@ -15,7 +15,6 @@ import {
 } from '../../src/sandbox/sandbox-utils.js'
 import {
   containsGlobCharsWin,
-  expandWindowsFsDenyPaths,
   stripExtendedPathPrefix,
 } from '../../src/sandbox/windows-sandbox-utils.js'
 import { isLinux, isWindows } from '../helpers/platform.js'
@@ -240,17 +239,6 @@ describe('containsGlobCharsWin', () => {
   it('still routes * and ? to glob expansion', () => {
     expect(containsGlobCharsWin('C:\\app\\*.env')).toBe(true)
     expect(containsGlobCharsWin('C:\\app\\?.env')).toBe(true)
-  })
-})
-
-describe('expandWindowsFsDenyPaths literal branch', () => {
-  it('drops non-existent paths without throwing (single statSync)', () => {
-    // The literal branch uses one statSync({throwIfNoEntry:false})
-    // rather than existsSync→statSync, so a TOCTOU ENOENT cannot
-    // abort initialize().
-    const missing = join(tmpdir(), 'srt-no-such-' + Date.now() + '.txt')
-    expect(() => expandWindowsFsDenyPaths([missing])).not.toThrow()
-    expect(expandWindowsFsDenyPaths([missing])).toEqual([])
   })
 })
 

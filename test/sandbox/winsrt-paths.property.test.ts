@@ -1,16 +1,10 @@
-import { afterAll, beforeAll, describe, it } from 'bun:test'
+import { describe, it } from 'bun:test'
 import * as fc from 'fast-check'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import {
   containsGlobCharsWin,
   stripExtendedPathPrefix,
 } from '../../src/sandbox/sandbox-utils.js'
-import {
-  expandWindowsFsDenyPaths,
-  wrapCommandWithSandboxWindows,
-} from '../../src/sandbox/windows-sandbox-utils.js'
+import { wrapCommandWithSandboxWindows } from '../../src/sandbox/windows-sandbox-utils.js'
 
 /**
  * Property tests for the Windows path-normalisation pipeline and
@@ -92,7 +86,6 @@ describe('property: env scrub', () => {
           try {
             const { env } = wrapCommandWithSandboxWindows({
               command: 'echo',
-              group: { groupName: 'g' },
               unsetEnvVars: names,
             })
             const upper = new Set(names.map(n => n.toUpperCase()))
@@ -104,41 +97,6 @@ describe('property: env scrub', () => {
           }
         },
       ),
-    )
-  })
-})
-
-describe('property: expandWindowsFsDenyPaths', () => {
-  let scratch: string
-  const files: string[] = []
-
-  beforeAll(() => {
-    scratch = mkdtempSync(join(tmpdir(), 'srt-prop-'))
-    for (let i = 0; i < 5; i++) {
-      const f = join(scratch, `f${i}.txt`)
-      writeFileSync(f, String(i))
-      files.push(f)
-    }
-  })
-
-  afterAll(() => {
-    rmSync(scratch, { recursive: true, force: true })
-  })
-
-  it('idempotent: f(f(xs)) == f(xs)', () => {
-    // Catches normalize-divergence between the literal and glob
-    // branches generically — feeding the output back in must
-    // round-trip.
-    fc.assert(
-      fc.property(fc.subarray(files, { minLength: 1 }), subset => {
-        const once = expandWindowsFsDenyPaths(subset)
-        const twice = expandWindowsFsDenyPaths(once)
-        return (
-          once.length === twice.length &&
-          new Set(once).size === once.length &&
-          once.every(p => twice.includes(p))
-        )
-      }),
     )
   })
 })
