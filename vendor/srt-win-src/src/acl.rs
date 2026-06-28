@@ -27,41 +27,34 @@
 //! broker-only ACE list with `(OI)(CI)` so the stamp inherits to
 //! the whole subtree (the marker ACE stays non-inheriting).
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 use std::ffi::c_void;
 use std::mem::size_of;
-use windows::Win32::Foundation::{
-    HANDLE, INVALID_HANDLE_VALUE,
-};
+use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
+    GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows::Win32::Security::{
-    AclSizeInformation, AddAccessAllowedAceEx, AddAccessDeniedAceEx,
-    AddAce, GetAce, GetAclInformation, GetLengthSid,
-    GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
-    GetSecurityDescriptorLength, InitializeAcl,
-    InitializeSecurityDescriptor, SetSecurityDescriptorControl,
-    SetSecurityDescriptorDacl, ACE_FLAGS, ACE_HEADER, ACE_REVISION,
-    ACL, ACL_REVISION, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE,
-    DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
-    OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
-    UNPROTECTED_DACL_SECURITY_INFORMATION,
+    ACE_FLAGS, ACE_HEADER, ACE_REVISION, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
+    AclSizeInformation, AddAccessAllowedAceEx, AddAccessDeniedAceEx, AddAce, CONTAINER_INHERIT_ACE,
+    DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorLength,
+    InitializeAcl, InitializeSecurityDescriptor, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, UNPROTECTED_DACL_SECURITY_INFORMATION,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW,
+    OPEN_EXISTING, VOLUME_NAME_DOS,
 };
 use windows::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetFinalPathNameByHandleW, FILE_ALL_ACCESS,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_NAME_NORMALIZED,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GETFINALPATHNAMEBYHANDLE_FLAGS, OPEN_EXISTING, VOLUME_NAME_DOS,
-};
 
 use crate::sid::LocalPsid;
-use crate::util::{local_free, pcwstr, wstr, OwnedHandle};
+use crate::util::{OwnedHandle, local_free, pcwstr, wstr};
 
 /// Owner-Rights well-known SID. ANY ACE for this SID replaces
 /// the kernel's implicit `READ_CONTROL|WRITE_DAC` grant to the
@@ -87,27 +80,26 @@ pub struct Mask(u32);
 
 impl Mask {
     // Standard rights.
-    pub const DELETE:       Self = Self(0x0001_0000);
+    pub const DELETE: Self = Self(0x0001_0000);
     pub const READ_CONTROL: Self = Self(0x0002_0000);
-    pub const WRITE_DAC:    Self = Self(0x0004_0000);
-    pub const SYNCHRONIZE:  Self = Self(0x0010_0000);
+    pub const WRITE_DAC: Self = Self(0x0004_0000);
+    pub const SYNCHRONIZE: Self = Self(0x0010_0000);
 
     // Generic — resolved via the object's GENERIC_MAPPING.
     pub const GENERIC_ALL: Self = Self(0x1000_0000);
 
     // File/dir-specific.
-    pub const FILE_DELETE_CHILD:    Self = Self(0x0000_0040);
-    pub const FILE_ALL:             Self = Self(FILE_ALL_ACCESS.0);
+    pub const FILE_DELETE_CHILD: Self = Self(0x0000_0040);
+    pub const FILE_ALL: Self = Self(FILE_ALL_ACCESS.0);
     pub const FILE_WRITE_ATTRIBUTES: Self = Self(0x0000_0100);
-    pub const FILE_GENERIC_READ:    Self = Self(FILE_GENERIC_READ.0);
-    pub const FILE_GENERIC_WRITE:   Self =
+    pub const FILE_GENERIC_READ: Self = Self(FILE_GENERIC_READ.0);
+    pub const FILE_GENERIC_WRITE: Self =
         Self(windows::Win32::Storage::FileSystem::FILE_GENERIC_WRITE.0);
     pub const FILE_GENERIC_EXECUTE: Self = Self(FILE_GENERIC_EXECUTE.0);
 
     /// `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE` — the WriteDeny
     /// stamp's Everyone allowance.
-    pub const FILE_READ_EXEC: Self =
-        Self::FILE_GENERIC_READ.with(Self::FILE_GENERIC_EXECUTE);
+    pub const FILE_READ_EXEC: Self = Self::FILE_GENERIC_READ.with(Self::FILE_GENERIC_EXECUTE);
 
     /// `FileSystemRights.Modify` MINUS `FILE_DELETE_CHILD`. Granted
     /// to the user SID on a stamped parent directory so the
@@ -125,19 +117,26 @@ impl Mask {
         .with(Self::DELETE)
         .without(Self::FILE_DELETE_CHILD);
 
-    pub const fn bits(self) -> u32 { self.0 }
-    pub const fn with(self, m: Self) -> Self { Self(self.0 | m.0) }
-    pub const fn without(self, m: Self) -> Self { Self(self.0 & !m.0) }
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+    pub const fn with(self, m: Self) -> Self {
+        Self(self.0 | m.0)
+    }
+    pub const fn without(self, m: Self) -> Self {
+        Self(self.0 & !m.0)
+    }
 }
 
 impl std::ops::BitOr for Mask {
     type Output = Self;
-    fn bitor(self, r: Self) -> Self { self.with(r) }
+    fn bitor(self, r: Self) -> Self {
+        self.with(r)
+    }
 }
 
 /// `(OI)(CI)` inheritance for directory-target ACEs.
-pub const OICI: ACE_FLAGS =
-    ACE_FLAGS(CONTAINER_INHERIT_ACE.0 | OBJECT_INHERIT_ACE.0);
+pub const OICI: ACE_FLAGS = ACE_FLAGS(CONTAINER_INHERIT_ACE.0 | OBJECT_INHERIT_ACE.0);
 /// No inheritance — the ACE applies to the object itself only.
 pub const NO_INHERIT: ACE_FLAGS = ACE_FLAGS(0);
 
@@ -157,11 +156,9 @@ impl Allow<'static> {
     /// write, so the conceptually-purer `OWNER_RIGHTS:0` never
     /// reaches disk. With this const + `Mask`'s private field, the
     /// mask-0 mistake is unspellable from policy code.
-    pub const OWNER_RIGHTS: Self =
-        Allow(SID_OWNER_RIGHTS, Mask::READ_CONTROL, NO_INHERIT);
+    pub const OWNER_RIGHTS: Self = Allow(SID_OWNER_RIGHTS, Mask::READ_CONTROL, NO_INHERIT);
     /// As [`Allow::OWNER_RIGHTS`] but `(OI)(CI)`-inheriting.
-    pub const OWNER_RIGHTS_OICI: Self =
-        Allow(SID_OWNER_RIGHTS, Mask::READ_CONTROL, OICI);
+    pub const OWNER_RIGHTS_OICI: Self = Allow(SID_OWNER_RIGHTS, Mask::READ_CONTROL, OICI);
 }
 
 /// Self-owning ACL: `buf` holds the `ACL` header + ACEs.
@@ -176,7 +173,9 @@ pub struct BuiltAcl {
 }
 
 impl BuiltAcl {
-    pub fn as_ptr(&self) -> *const ACL { self.buf.as_ptr() as *const ACL }
+    pub fn as_ptr(&self) -> *const ACL {
+        self.buf.as_ptr() as *const ACL
+    }
 
     /// Wrap this ACL in an absolute-format SD with `SE_DACL_PROTECTED`
     /// set, plus a `SECURITY_ATTRIBUTES` borrowing it — for
@@ -193,28 +192,25 @@ impl BuiltAcl {
     /// owner/group to the caller, which is what we want.
     pub fn into_security_attributes(self) -> Result<OwnedSa> {
         let mut sd: Box<SECURITY_DESCRIPTOR> = Box::default();
-        let psd =
-            PSECURITY_DESCRIPTOR(&mut *sd as *mut _ as *mut c_void);
+        let psd = PSECURITY_DESCRIPTOR(&mut *sd as *mut _ as *mut c_void);
         unsafe {
-            InitializeSecurityDescriptor(
-                psd, SECURITY_DESCRIPTOR_REVISION,
-            )
-            .context("InitializeSecurityDescriptor")?;
-            SetSecurityDescriptorDacl(
-                psd, true, Some(self.as_ptr()), false,
-            )
-            .context("SetSecurityDescriptorDacl")?;
-            SetSecurityDescriptorControl(
-                psd, SE_DACL_PROTECTED, SE_DACL_PROTECTED,
-            )
-            .context("SetSecurityDescriptorControl(PROTECTED)")?;
+            InitializeSecurityDescriptor(psd, SECURITY_DESCRIPTOR_REVISION)
+                .context("InitializeSecurityDescriptor")?;
+            SetSecurityDescriptorDacl(psd, true, Some(self.as_ptr()), false)
+                .context("SetSecurityDescriptorDacl")?;
+            SetSecurityDescriptorControl(psd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+                .context("SetSecurityDescriptorControl(PROTECTED)")?;
         }
         let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: psd.0,
             bInheritHandle: false.into(),
         };
-        Ok(OwnedSa { _acl: self, _sd: sd, sa })
+        Ok(OwnedSa {
+            _acl: self,
+            _sd: sd,
+            sa,
+        })
     }
 }
 
@@ -228,7 +224,9 @@ pub struct OwnedSa {
 }
 
 impl OwnedSa {
-    pub fn as_ptr(&self) -> *const SECURITY_ATTRIBUTES { &self.sa }
+    pub fn as_ptr(&self) -> *const SECURITY_ATTRIBUTES {
+        &self.sa
+    }
 }
 
 /// A de-duplicated, pre-parsed ALLOW ACE list. Build once per
@@ -268,10 +266,7 @@ impl ParsedAces {
     /// ALLOW ACEs + (when `Some`) one trailing marker
     /// `ACCESS_DENIED_ACE{S-1-0-h.., READ_CONTROL, flags=0}`.
     /// `classify_sd` matches the marker position-agnostically.
-    pub fn build_with_marker(
-        &self,
-        marker: Option<&MarkerHash>,
-    ) -> Result<BuiltAcl> {
+    pub fn build_with_marker(&self, marker: Option<&MarkerHash>) -> Result<BuiltAcl> {
         let marker_sid = marker
             .map(|h| LocalPsid::from_string(&marker_sid_string(h)))
             .transpose()
@@ -281,27 +276,20 @@ impl ParsedAces {
         // per ACE (`SidStart` embeds the SID).
         let mut total = size_of::<ACL>();
         for (s, _, _) in &self.rows {
-            total +=
-                ACE_FIXED + unsafe { GetLengthSid(s.as_psid()) } as usize;
+            total += ACE_FIXED + unsafe { GetLengthSid(s.as_psid()) } as usize;
         }
         if let Some(m) = &marker_sid {
-            total +=
-                ACE_FIXED + unsafe { GetLengthSid(m.as_psid()) } as usize;
+            total += ACE_FIXED + unsafe { GetLengthSid(m.as_psid()) } as usize;
         }
         total = (total + 3) & !3; // DWORD-align
 
         let mut buf = vec![0u8; total];
         let acl = buf.as_mut_ptr() as *mut ACL;
         unsafe {
-            InitializeAcl(acl, total as u32, ACL_REVISION)
-                .context("InitializeAcl")?;
+            InitializeAcl(acl, total as u32, ACL_REVISION).context("InitializeAcl")?;
             for (s, m, fl) in &self.rows {
-                AddAccessAllowedAceEx(
-                    acl, ACL_REVISION, *fl, m.bits(), s.as_psid(),
-                )
-                .with_context(|| {
-                    format!("AddAccessAllowedAceEx({:#x})", m.bits())
-                })?;
+                AddAccessAllowedAceEx(acl, ACL_REVISION, *fl, m.bits(), s.as_psid())
+                    .with_context(|| format!("AddAccessAllowedAceEx({:#x})", m.bits()))?;
             }
             if let Some(m) = &marker_sid {
                 // READ_CONTROL not 0; NO_INHERIT — see hash-ACE note.
@@ -315,7 +303,10 @@ impl ParsedAces {
                 .context("AddAccessDeniedAceEx(marker)")?;
             }
         }
-        Ok(BuiltAcl { buf, _marker: marker_sid })
+        Ok(BuiltAcl {
+            buf,
+            _marker: marker_sid,
+        })
     }
 }
 
@@ -359,9 +350,7 @@ pub fn marker_sid_string(h: &MarkerHash) -> String {
     let mut s = String::with_capacity(96);
     s.push_str("S-1-0");
     for i in 0..8 {
-        let sub = u32::from_le_bytes([
-            h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3],
-        ]);
+        let sub = u32::from_le_bytes([h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]]);
         s.push('-');
         s.push_str(&sub.to_string());
     }
@@ -369,10 +358,7 @@ pub fn marker_sid_string(h: &MarkerHash) -> String {
 }
 
 /// `SHA-256(original_sd || file_id)`.
-pub fn compute_marker_hash(
-    original_sd: &CapturedSd,
-    file_id: &FileId,
-) -> MarkerHash {
+pub fn compute_marker_hash(original_sd: &CapturedSd, file_id: &FileId) -> MarkerHash {
     let mut h = Sha256::new();
     h.update(original_sd.as_bytes());
     h.update(file_id.as_bytes());
@@ -381,18 +367,13 @@ pub fn compute_marker_hash(
 
 /// `SetNamedSecurityInfoW(SE_FILE_OBJECT, DACL | PROTECTED)` for
 /// a file or directory. `label` is for the error context only.
-pub fn set_file_dacl_protected(
-    canonical_path: &str,
-    dacl: &BuiltAcl,
-    label: &str,
-) -> Result<()> {
+pub fn set_file_dacl_protected(canonical_path: &str, dacl: &BuiltAcl, label: &str) -> Result<()> {
     let w = wstr(canonical_path);
     let r = unsafe {
         SetNamedSecurityInfoW(
             pcwstr(&w),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION
-                | PROTECTED_DACL_SECURITY_INFORMATION,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             None,
             None,
             Some(dacl.as_ptr()),
@@ -452,7 +433,11 @@ impl AclMask {
     }
     /// `max(self, other)` under the strictness order.
     pub fn max(self, other: AclMask) -> AclMask {
-        if self.is_stricter_than(other) { self } else { other }
+        if self.is_stricter_than(other) {
+            self
+        } else {
+            other
+        }
     }
 }
 
@@ -581,20 +566,15 @@ unsafe fn walk_aces(dacl: *const ACL) -> Result<Vec<AceView>> {
     let mut out = Vec::with_capacity(info.AceCount as usize);
     for i in 0..info.AceCount {
         let mut ace: *mut c_void = std::ptr::null_mut();
-        unsafe { GetAce(dacl, i, &mut ace) }
-            .map_err(|e| anyhow!("GetAce({i}): {e}"))?;
+        unsafe { GetAce(dacl, i, &mut ace) }.map_err(|e| anyhow!("GetAce({i}): {e}"))?;
         let hdr = ace as *const ACE_HEADER;
         let (ace_type, ace_flags, ace_size) =
             unsafe { ((*hdr).AceType, (*hdr).AceFlags, (*hdr).AceSize) };
-        let bytes = unsafe {
-            std::slice::from_raw_parts(ace as *const u8, ace_size as usize)
-        };
+        let bytes = unsafe { std::slice::from_raw_parts(ace as *const u8, ace_size as usize) };
         if (ace_size as usize) < ACE_FIXED + 8 {
             bail!("walk_aces: ACE {i} too small ({ace_size}B)");
         }
-        let mask = u32::from_le_bytes([
-            bytes[4], bytes[5], bytes[6], bytes[7],
-        ]);
+        let mask = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         let sid_start = &bytes[ACE_FIXED..];
         let sub = sid_start.get(1).copied().unwrap_or(0) as usize;
         let sid_len = (8 + 4 * sub).min(sid_start.len());
@@ -674,37 +654,26 @@ pub struct PrebuiltDacls {
 }
 
 impl PrebuiltDacls {
-    /// Same-user mode: trustee = the discriminator group; parent
-    /// allow-list applied. The `user_sid` for the parent allow-list
-    /// is read here so callers don't repeat the lookup.
-    ///
-    /// (Separate-user mode does NOT use this — it applies an
-    /// additive DENY ACE for the sandbox user via [`SbAceSet`]
-    /// instead of a PROTECTED rewrite.)
-    pub fn for_current_user(group_sid: &str) -> Result<Self> {
+    /// `build` keyed on the calling process's user SID for both
+    /// trustee and user. Retained only so [`crate::state_db`]'s
+    /// crash-recovery can classify any leftover snapshot rows from
+    /// a prior install; nothing in this crate writes the
+    /// PROTECTED-stamp shape any more.
+    pub fn for_current_user() -> Result<Self> {
         let user_sid = crate::sid::current_user_sid()?;
-        Self::build(group_sid, &user_sid)
+        Self::build(&user_sid, &user_sid)
     }
 
-    pub fn build(
-        trustee_sid: &str,
-        user_sid: &str,
-    ) -> Result<Self> {
-        let read_deny = ParsedAces::parse(&broker_only_aces(
-            trustee_sid, AclMask::ReadDeny, false,
-        ))?;
-        let write_deny = ParsedAces::parse(&broker_only_aces(
-            trustee_sid, AclMask::WriteDeny, false,
-        ))?;
-        let dir_read_deny = ParsedAces::parse(&broker_only_aces(
-            trustee_sid, AclMask::ReadDeny, true,
-        ))?;
-        let dir_write_deny = ParsedAces::parse(&broker_only_aces(
-            trustee_sid, AclMask::WriteDeny, true,
-        ))?;
-        let parent = ParsedAces::parse(&parent_allow_list_aces(
-            trustee_sid, user_sid,
-        ))?;
+    pub fn build(trustee_sid: &str, user_sid: &str) -> Result<Self> {
+        let read_deny =
+            ParsedAces::parse(&broker_only_aces(trustee_sid, AclMask::ReadDeny, false))?;
+        let write_deny =
+            ParsedAces::parse(&broker_only_aces(trustee_sid, AclMask::WriteDeny, false))?;
+        let dir_read_deny =
+            ParsedAces::parse(&broker_only_aces(trustee_sid, AclMask::ReadDeny, true))?;
+        let dir_write_deny =
+            ParsedAces::parse(&broker_only_aces(trustee_sid, AclMask::WriteDeny, true))?;
+        let parent = ParsedAces::parse(&parent_allow_list_aces(trustee_sid, user_sid))?;
         let keys_of = |a: &ParsedAces| -> Result<AceKeys> {
             let d = a.build_with_marker(None)?;
             Ok(ace_keys(&unsafe { walk_aces(d.as_ptr()) }?))
@@ -742,10 +711,7 @@ impl PrebuiltDacls {
 /// derivative of a broker stamp (PROTECTED + marker present, OR
 /// PROTECTED + exact broker shape) routes to a fail-closed class
 /// instead.
-pub fn classify_sd(
-    sd: &CapturedSd,
-    calib: &StampCalibration,
-) -> Result<StampClass> {
+pub fn classify_sd(sd: &CapturedSd, calib: &StampCalibration) -> Result<StampClass> {
     // Real broker stamps are always PROTECTED. An UNPROTECTED DACL
     // whose inherited ACEs happen to match a broker shape (e.g. a
     // file under the broker-only state-DB dir) is pristine.
@@ -786,9 +752,7 @@ pub fn classify_sd(
         // present (extra/tweaked ACE, or a stamp from a different
         // group/user SID — the marker is unforgeable so the DACL is
         // a derivative of SOME broker stamp). NEVER `Unstamped`.
-        (Some(_), None) | (None, Some(_)) => {
-            StampClass::StampedUnrecognized
-        }
+        (Some(_), None) | (None, Some(_)) => StampClass::StampedUnrecognized,
         (None, None) => StampClass::Unstamped,
     })
 }
@@ -843,9 +807,7 @@ impl std::error::Error for CanonError {}
 /// including a canonical path that is not UTF-8-representable
 /// (unpaired surrogates) — fail closed rather than round-trip a
 /// U+FFFD-substituted string into the wrong filesystem object.
-pub fn canonicalize_path(
-    path: &str,
-) -> Result<(String, bool), CanonError> {
+pub fn canonicalize_path(path: &str) -> Result<(String, bool), CanonError> {
     // Glob check on the INPUT, ignoring the `\\?\` extended-path
     // prefix (its `?` is not a wildcard). Without the strip,
     // canonicalize_path would reject its OWN output (which always
@@ -858,13 +820,11 @@ pub fn canonicalize_path(
         // Open without requesting any data access so we don't
         // need read permission on the target.
         // `BACKUP_SEMANTICS` lets directories open too.
-        let h = open_for_metadata(path).with_context(|| {
-            format!("open '{path}' for canonicalization")
-        })?;
+        let h = open_for_metadata(path)
+            .with_context(|| format!("open '{path}' for canonicalization"))?;
 
-        let buf = final_path_from_handle(h.raw()).with_context(|| {
-            format!("GetFinalPathNameByHandleW('{path}')")
-        })?;
+        let buf = final_path_from_handle(h.raw())
+            .with_context(|| format!("GetFinalPathNameByHandleW('{path}')"))?;
         let canonical = String::from_utf16_lossy(&buf);
         if !utf16_roundtrips(&buf, &canonical) {
             bail!(
@@ -878,8 +838,7 @@ pub fn canonicalize_path(
         // `FILE_FLAG_OPEN_REPARSE_POINT`, so a symlink-to-dir was
         // already followed and `h` is the directory itself.
         use windows::Win32::Storage::FileSystem::{
-            FileBasicInfo, GetFileInformationByHandleEx,
-            FILE_BASIC_INFO,
+            FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
         };
         let mut info = FILE_BASIC_INFO::default();
         unsafe {
@@ -890,13 +849,8 @@ pub fn canonicalize_path(
                 size_of::<FILE_BASIC_INFO>() as u32,
             )
         }
-        .with_context(|| {
-            format!(
-                "GetFileInformationByHandleEx(FileBasicInfo) '{path}'"
-            )
-        })?;
-        let is_dir =
-            info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+        .with_context(|| format!("GetFileInformationByHandleEx(FileBasicInfo) '{path}'"))?;
+        let is_dir = info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
         Ok((canonical, is_dir))
     })()
     .map_err(CanonError::Other)
@@ -928,9 +882,7 @@ fn open_for_metadata(path: &str) -> Result<OwnedHandle> {
 /// `GetFinalPathNameByHandleW` two-call sizing pattern. Returns the
 /// raw UTF-16 buffer (no NUL); caller decodes and round-trip-checks.
 fn final_path_from_handle(h: HANDLE) -> Result<Vec<u16>> {
-    let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(
-        FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0,
-    );
+    let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0);
     let need = unsafe { GetFinalPathNameByHandleW(h, &mut [], flags) };
     if need == 0 {
         bail!("sizing: {}", std::io::Error::last_os_error());
@@ -952,9 +904,7 @@ fn final_path_from_handle(h: HANDLE) -> Result<Vec<u16>> {
 /// storage and round-tripping into `restore_sd`.
 pub fn capture_sd(canonical_path: &str) -> Result<CapturedSd> {
     let w = wstr(canonical_path);
-    let info = DACL_SECURITY_INFORMATION
-        | OWNER_SECURITY_INFORMATION
-        | GROUP_SECURITY_INFORMATION;
+    let info = DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
     let mut psd = PSECURITY_DESCRIPTOR::default();
     unsafe {
         let r = GetNamedSecurityInfoW(
@@ -981,9 +931,7 @@ pub fn capture_sd(canonical_path: &str) -> Result<CapturedSd> {
         local_free(psd.0);
         bail!("GetSecurityDescriptorLength('{canonical_path}') == 0");
     }
-    let bytes = unsafe {
-        std::slice::from_raw_parts(psd.0 as *const u8, len).to_vec()
-    };
+    let bytes = unsafe { std::slice::from_raw_parts(psd.0 as *const u8, len).to_vec() };
     local_free(psd.0);
     Ok(CapturedSd(bytes))
 }
@@ -1021,10 +969,8 @@ pub fn restore_sd(canonical_path: &str, sd: &CapturedSd) -> Result<()> {
         // against `SE_DACL_PROTECTED.0`.
         let mut control: u16 = 0;
         let mut rev = 0u32;
-        let was_protected =
-            GetSecurityDescriptorControl(psd, &mut control, &mut rev)
-                .is_ok()
-                && (control & SE_DACL_PROTECTED.0) != 0;
+        let was_protected = GetSecurityDescriptorControl(psd, &mut control, &mut rev).is_ok()
+            && (control & SE_DACL_PROTECTED.0) != 0;
 
         // DACL ONLY. Stamp never touched owner/group, and writing
         // them back fails with `ERROR_INVALID_OWNER` for any owner
@@ -1055,29 +1001,20 @@ pub fn restore_sd(canonical_path: &str, sd: &CapturedSd) -> Result<()> {
         //   explicit ACL — exactly "no explicit DACL, inheritance
         //   on".
         let explicit_only;
-        let dacl_arg: Option<*const ACL> =
-            if !present.as_bool() || dacl.is_null() {
-                info |= UNPROTECTED_DACL_SECURITY_INFORMATION;
-                None
-            } else if was_protected {
-                info |= PROTECTED_DACL_SECURITY_INFORMATION;
-                Some(dacl as *const ACL)
-            } else {
-                explicit_only = build_explicit_only_acl(dacl)?;
-                info |= UNPROTECTED_DACL_SECURITY_INFORMATION;
-                Some(explicit_only.as_ptr() as *const ACL)
-            };
+        let dacl_arg: Option<*const ACL> = if !present.as_bool() || dacl.is_null() {
+            info |= UNPROTECTED_DACL_SECURITY_INFORMATION;
+            None
+        } else if was_protected {
+            info |= PROTECTED_DACL_SECURITY_INFORMATION;
+            Some(dacl as *const ACL)
+        } else {
+            explicit_only = build_explicit_only_acl(dacl)?;
+            info |= UNPROTECTED_DACL_SECURITY_INFORMATION;
+            Some(explicit_only.as_ptr() as *const ACL)
+        };
 
         let w = wstr(canonical_path);
-        let r = SetNamedSecurityInfoW(
-            pcwstr(&w),
-            SE_FILE_OBJECT,
-            info,
-            None,
-            None,
-            dacl_arg,
-            None,
-        );
+        let r = SetNamedSecurityInfoW(pcwstr(&w), SE_FILE_OBJECT, info, None, None, dacl_arg, None);
         if r.is_err() {
             bail!(
                 "SetNamedSecurityInfoW(restore '{canonical_path}'): \
@@ -1097,16 +1034,16 @@ pub fn restore_sd(canonical_path: &str, sd: &CapturedSd) -> Result<()> {
 /// child has it deny-only); under the separate-user model it's the
 /// REAL user's SID (the broker matches; the sandbox-user child
 /// does not).
-fn broker_only_aces(
-    trustee_sid: &str,
-    mask: AclMask,
-    inherit: bool,
-) -> Vec<Allow<'_>> {
+fn broker_only_aces(trustee_sid: &str, mask: AclMask, inherit: bool) -> Vec<Allow<'_>> {
     let fl = if inherit { OICI } else { NO_INHERIT };
-    let ow = if inherit { Allow::OWNER_RIGHTS_OICI } else { Allow::OWNER_RIGHTS };
+    let ow = if inherit {
+        Allow::OWNER_RIGHTS_OICI
+    } else {
+        Allow::OWNER_RIGHTS
+    };
     let mut aces = vec![
-        Allow(trustee_sid,        Mask::FILE_ALL, fl),
-        Allow(SID_SYSTEM,         Mask::FILE_ALL, fl),
+        Allow(trustee_sid, Mask::FILE_ALL, fl),
+        Allow(SID_SYSTEM, Mask::FILE_ALL, fl),
         Allow(SID_BUILTIN_ADMINS, Mask::FILE_ALL, fl), // dedup'd if == trustee
         ow,
     ];
@@ -1127,15 +1064,12 @@ fn broker_only_aces(
 /// `OWNER_RIGHTS` ACE is mandatory: without it an owner-child gets
 /// implicit `READ_CONTROL|WRITE_DAC`, can rewrite the directory's
 /// DACL, and re-grant itself `FILE_DELETE_CHILD`.
-fn parent_allow_list_aces<'a>(
-    group_sid: &'a str,
-    user_sid: &'a str,
-) -> [Allow<'a>; 5] {
+fn parent_allow_list_aces<'a>(group_sid: &'a str, user_sid: &'a str) -> [Allow<'a>; 5] {
     [
-        Allow(SID_SYSTEM,         Mask::FILE_ALL,      OICI),
-        Allow(group_sid,          Mask::FILE_ALL,      OICI),
-        Allow(SID_BUILTIN_ADMINS, Mask::FILE_ALL,      OICI), // dedup'd if == group
-        Allow(user_sid,           Mask::MODIFY_NO_FDC, OICI),
+        Allow(SID_SYSTEM, Mask::FILE_ALL, OICI),
+        Allow(group_sid, Mask::FILE_ALL, OICI),
+        Allow(SID_BUILTIN_ADMINS, Mask::FILE_ALL, OICI), // dedup'd if == group
+        Allow(user_sid, Mask::MODIFY_NO_FDC, OICI),
         Allow::OWNER_RIGHTS,
     ]
 }
@@ -1149,8 +1083,7 @@ pub fn build_broker_only_dacl(
     inherit: bool,
     marker: Option<&MarkerHash>,
 ) -> Result<BuiltAcl> {
-    ParsedAces::parse(&broker_only_aces(group_sid, mask, inherit))?
-        .build_with_marker(marker)
+    ParsedAces::parse(&broker_only_aces(group_sid, mask, inherit))?.build_with_marker(marker)
 }
 
 /// One-shot build (parse + emit). See [`build_broker_only_dacl`].
@@ -1159,8 +1092,7 @@ pub fn build_parent_allow_list_dacl(
     user_sid: &str,
     marker: Option<&MarkerHash>,
 ) -> Result<BuiltAcl> {
-    ParsedAces::parse(&parent_allow_list_aces(group_sid, user_sid))?
-        .build_with_marker(marker)
+    ParsedAces::parse(&parent_allow_list_aces(group_sid, user_sid))?.build_with_marker(marker)
 }
 
 /// Build + apply the broker-only stamp (DACL+marker, `PROTECTED`)
@@ -1176,8 +1108,9 @@ pub fn stamp_target_apply(
     is_dir: bool,
     marker: &MarkerHash,
 ) -> Result<()> {
-    let dacl =
-        dacls.target_aces(mask, is_dir).build_with_marker(Some(marker))?;
+    let dacl = dacls
+        .target_aces(mask, is_dir)
+        .build_with_marker(Some(marker))?;
     set_file_dacl_protected(canonical_path, &dacl, "stamp")
 }
 
@@ -1190,33 +1123,27 @@ pub fn stamp_target_apply(
 /// sandbox user has been provisioned: the credential file in this
 /// directory is encrypted with **machine-scope** DPAPI, which any
 /// local account can decrypt — so the sandbox account MUST NOT be
-/// able to read it. The broker-only `PROTECTED` allow set already
-/// excludes the sandbox user (it's not in `<group_sid>` / SYSTEM /
-/// Admins), but the explicit DENY makes that intent visible in
-/// `Get-Acl` and survives any future widening of the allow set.
+/// able to read it. The real-user `PROTECTED` allow set already
+/// excludes the sandbox user, but the explicit DENY makes that
+/// intent visible in `Get-Acl` and survives any future widening of
+/// the allow set.
 ///
 /// Built via SDDL because [`build_allow_dacl`] only emits ALLOW
-/// ACEs (plus the marker DENY), and adding a generic DENY row to
-/// the [`Allow`]/[`ParsedAces`] table would invite misuse in the
-/// per-file stamp paths where DENY ACEs interact badly with
-/// inheritance. NOT the `acl stamp` directory-target path —
-/// that uses the marker-carrying [`PrebuiltDacls`] shapes.
-pub fn stamp_dir_inheriting(
-    canonical_path: &str,
-    group_sid: &str,
-    deny_sid: Option<&str>,
-) -> Result<()> {
+/// ACEs, and adding a generic DENY row to the [`Allow`]/
+/// [`ParsedAces`] table would invite misuse.
+pub fn stamp_dir_inheriting(canonical_path: &str, deny_sid: Option<&str>) -> Result<()> {
     let deny = deny_sid
         .map(|s| format!("(D;OICI;FA;;;{s})"))
         .unwrap_or_default();
-    // Same trustees and masks as `broker_only_aces(ReadDeny,
-    // inherit=true)`: <group>/SY/BA = FILE_ALL `(OI)(CI)`,
+    // Trustee = the **real user** (the broker matches; the
+    // `srt-sandbox` child does not). SY/BA = FILE_ALL `(OI)(CI)`;
     // OWNER_RIGHTS = READ_CONTROL `(OI)(CI)`. SDDL's `FA` =
     // `FILE_ALL_ACCESS`; `RC` = `READ_CONTROL`; `S-1-3-4` =
     // OWNER_RIGHTS. Canonical ACE order = DENY before ALLOW.
+    let user_sid = crate::sid::current_user_sid()?;
     let sddl = format!(
         "D:P{deny}\
-         (A;OICI;FA;;;{group_sid})\
+         (A;OICI;FA;;;{user_sid})\
          (A;OICI;FA;;;SY)\
          (A;OICI;FA;;;BA)\
          (A;OICI;RC;;;S-1-3-4)"
@@ -1229,11 +1156,7 @@ pub fn stamp_dir_inheriting(
 /// (which the [`BuiltAcl`] machinery deliberately doesn't expose).
 /// The `D:P` prefix in `sddl` is informational; `PROTECTED` is set
 /// here regardless via `PROTECTED_DACL_SECURITY_INFORMATION`.
-pub fn set_path_dacl_from_sddl(
-    path: &str,
-    sddl: &str,
-    label: &str,
-) -> Result<()> {
+pub fn set_path_dacl_from_sddl(path: &str, sddl: &str, label: &str) -> Result<()> {
     use windows::Win32::Security::GetSecurityDescriptorDacl;
     let sd = crate::util::OwnedSd::from_sddl(sddl)
         .with_context(|| format!("{label}: build SD from SDDL"))?;
@@ -1241,10 +1164,8 @@ pub fn set_path_dacl_from_sddl(
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut defaulted = windows::core::BOOL::from(false);
     unsafe {
-        GetSecurityDescriptorDacl(
-            sd.ptr, &mut present, &mut dacl, &mut defaulted,
-        )
-        .with_context(|| format!("{label}: GetSecurityDescriptorDacl"))?;
+        GetSecurityDescriptorDacl(sd.ptr, &mut present, &mut dacl, &mut defaulted)
+            .with_context(|| format!("{label}: GetSecurityDescriptorDacl"))?;
     }
     if !present.as_bool() || dacl.is_null() {
         bail!("{label}: SDDL '{sddl}' yielded no DACL");
@@ -1254,8 +1175,7 @@ pub fn set_path_dacl_from_sddl(
         SetNamedSecurityInfoW(
             pcwstr(&w),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION
-                | PROTECTED_DACL_SECURITY_INFORMATION,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             None,
             None,
             Some(dacl),
@@ -1385,9 +1305,7 @@ impl SbAce {
         use DenyMask::ReadDeny as Dr;
         use GrantMask::Modify as Gm;
         match (self, other) {
-            (SbAce::Grant(Gm), _) | (_, SbAce::Grant(Gm)) => {
-                SbAce::Grant(Gm)
-            }
+            (SbAce::Grant(Gm), _) | (_, SbAce::Grant(Gm)) => SbAce::Grant(Gm),
             (SbAce::Grant(_), _) | (_, SbAce::Grant(_)) => self,
             (SbAce::Deny(Dr), _) | (_, SbAce::Deny(Dr)) => SbAce::Deny(Dr),
             _ => self,
@@ -1423,17 +1341,11 @@ pub struct SbAceSet {
 ///
 /// Both grant and deny carry `(OI)(CI)` so directory targets cover
 /// the subtree; on a file the inheritance flags are inert.
-pub fn apply_sandbox_aces(
-    canonical_path: &str,
-    sandbox_sid: &str,
-    set: SbAceSet,
-) -> Result<()> {
+pub fn apply_sandbox_aces(canonical_path: &str, sandbox_sid: &str, set: SbAceSet) -> Result<()> {
     let sid = LocalPsid::from_string(sandbox_sid)
         .with_context(|| format!("parse sandbox SID '{sandbox_sid}'"))?;
     let sid_len = unsafe { GetLengthSid(sid.as_psid()) } as usize;
-    let sid_bytes = unsafe {
-        std::slice::from_raw_parts(sid.as_psid().0 as *const u8, sid_len)
-    };
+    let sid_bytes = unsafe { std::slice::from_raw_parts(sid.as_psid().0 as *const u8, sid_len) };
     let w = wstr(canonical_path);
     // 1. Read the current DACL.
     let mut old: *mut ACL = std::ptr::null_mut();
@@ -1478,11 +1390,9 @@ pub fn apply_sandbox_aces(
         }
         for i in 0..info.AceCount {
             let mut ace: *mut c_void = std::ptr::null_mut();
-            unsafe { GetAce(old, i, &mut ace) }
-                .map_err(|e| anyhow!("GetAce({i}): {e}"))?;
+            unsafe { GetAce(old, i, &mut ace) }.map_err(|e| anyhow!("GetAce({i}): {e}"))?;
             let hdr = ace as *const ACE_HEADER;
-            let (flags, sz) =
-                unsafe { ((*hdr).AceFlags, (*hdr).AceSize) };
+            let (flags, sz) = unsafe { ((*hdr).AceFlags, (*hdr).AceSize) };
             if flags & INHERITED_ACE != 0 {
                 continue;
             }
@@ -1492,9 +1402,7 @@ pub fn apply_sandbox_aces(
                     (sz as usize).saturating_sub(ACE_FIXED),
                 )
             };
-            if sid_start.len() >= sid_len
-                && sid_start[..sid_len] == *sid_bytes
-            {
+            if sid_start.len() >= sid_len && sid_start[..sid_len] == *sid_bytes {
                 continue; // drop sandbox-SID ACE (allow AND deny)
             }
             keep.push((ace as *const c_void, sz));
@@ -1504,21 +1412,16 @@ pub fn apply_sandbox_aces(
     // 3. Build fresh ACL: set's entries (deny-first canonical order)
     //    then surviving explicit ACEs.
     let new_ace_sz = ACE_FIXED + sid_len;
-    let n_new = set.deny.is_some() as usize
-        + set.deny_fdc as usize
-        + set.grant.is_some() as usize;
+    let n_new = set.deny.is_some() as usize + set.deny_fdc as usize + set.grant.is_some() as usize;
     let mut total = size_of::<ACL>() + keep_sz + n_new * new_ace_sz;
     total = (total + 3) & !3;
     let mut buf = vec![0u8; total];
     let acl = buf.as_mut_ptr() as *mut ACL;
     unsafe {
-        InitializeAcl(acl, total as u32, src_rev)
-            .context("InitializeAcl(recompose)")?;
+        InitializeAcl(acl, total as u32, src_rev).context("InitializeAcl(recompose)")?;
         if let Some(m) = set.deny {
-            AddAccessDeniedAceEx(
-                acl, src_rev, OICI, m.bits(), sid.as_psid(),
-            )
-            .context("AddAccessDeniedAceEx(deny)")?;
+            AddAccessDeniedAceEx(acl, src_rev, OICI, m.bits(), sid.as_psid())
+                .context("AddAccessDeniedAceEx(deny)")?;
         }
         if set.deny_fdc {
             AddAccessDeniedAceEx(
@@ -1531,22 +1434,18 @@ pub fn apply_sandbox_aces(
             .context("AddAccessDeniedAceEx(deny-fdc)")?;
         }
         if let Some(m) = set.grant {
-            AddAccessAllowedAceEx(
-                acl, src_rev, OICI, m.bits(), sid.as_psid(),
-            )
-            .context("AddAccessAllowedAceEx(grant)")?;
+            AddAccessAllowedAceEx(acl, src_rev, OICI, m.bits(), sid.as_psid())
+                .context("AddAccessAllowedAceEx(grant)")?;
         }
         for (ace, sz) in &keep {
-            AddAce(acl, src_rev, u32::MAX, *ace, *sz as u32)
-                .context("AddAce(keep)")?;
+            AddAce(acl, src_rev, u32::MAX, *ace, *sz as u32).context("AddAce(keep)")?;
         }
         // 4. Write back. UNPROTECTED so the kernel re-derives
         //    inherited ACEs from the parent.
         let r = SetNamedSecurityInfoW(
             pcwstr(&w),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION
-                | UNPROTECTED_DACL_SECURITY_INFORMATION,
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
             None,
             None,
             Some(acl),
@@ -1573,16 +1472,17 @@ pub fn apply_parent_allow_list(
     set_file_dacl_protected(canonical_parent_path, &dacl, "parent allow-list")
 }
 
-/// `SECURITY_ATTRIBUTES` for the named init-mutex — broker-only
-/// (`<group>`/SYSTEM/Admins) so a sandbox child cannot open it
-/// (and therefore cannot stall stamps by sitting on the lock).
+/// `SECURITY_ATTRIBUTES` for the named init-mutex — real-user-only
+/// (`<current user>`/SYSTEM/Admins) so a sandbox child cannot open
+/// it (and therefore cannot stall stamps by sitting on the lock).
 /// `GENERIC_ALL` is the kernel-object equivalent of
 /// `FILE_ALL_ACCESS`; the kernel resolves it via the mutex's
 /// generic mapping at create time.
-pub fn build_init_mutex_sa(group_sid: &str) -> Result<OwnedSa> {
+pub fn build_init_mutex_sa() -> Result<OwnedSa> {
+    let user_sid = crate::sid::current_user_sid()?;
     build_allow_dacl(&[
-        Allow(group_sid,          Mask::GENERIC_ALL, NO_INHERIT),
-        Allow(SID_SYSTEM,         Mask::GENERIC_ALL, NO_INHERIT),
+        Allow(&user_sid, Mask::GENERIC_ALL, NO_INHERIT),
+        Allow(SID_SYSTEM, Mask::GENERIC_ALL, NO_INHERIT),
         Allow(SID_BUILTIN_ADMINS, Mask::GENERIC_ALL, NO_INHERIT),
         Allow::OWNER_RIGHTS,
     ])?
@@ -1629,7 +1529,10 @@ impl FileId {
         vs.copy_from_slice(&b[..8]);
         let mut id = [0u8; 16];
         id.copy_from_slice(&b[8..]);
-        Ok(Self { volume_serial: u64::from_le_bytes(vs), id128: id })
+        Ok(Self {
+            volume_serial: u64::from_le_bytes(vs),
+            id128: id,
+        })
     }
     pub fn to_hex(&self) -> String {
         let b = self.as_bytes();
@@ -1644,7 +1547,7 @@ impl FileId {
 /// `FILE_ID_INFO` of an already-open handle.
 fn file_id_from_handle(h: HANDLE) -> Result<FileId> {
     use windows::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
     };
     let mut info = FILE_ID_INFO::default();
     unsafe {
@@ -1668,18 +1571,13 @@ fn file_id_from_handle(h: HANDLE) -> Result<FileId> {
 /// under an unstamped parent directory — so the parent allow-list
 /// alone cannot fence delete/rename via that other name; callers
 /// route such files to the per-exec handle fence.
-pub fn capture_id_and_links(
-    canonical_path: &str,
-) -> Result<(FileId, u32)> {
+pub fn capture_id_and_links(canonical_path: &str) -> Result<(FileId, u32)> {
     use windows::Win32::Storage::FileSystem::{
-        FileStandardInfo, GetFileInformationByHandleEx,
-        FILE_STANDARD_INFO,
+        FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
     };
-    let h = open_for_metadata(canonical_path).with_context(|| {
-        format!("open '{canonical_path}' for file_id+links")
-    })?;
-    let id = file_id_from_handle(h.raw())
-        .with_context(|| format!("file_id '{canonical_path}'"))?;
+    let h = open_for_metadata(canonical_path)
+        .with_context(|| format!("open '{canonical_path}' for file_id+links"))?;
+    let id = file_id_from_handle(h.raw()).with_context(|| format!("file_id '{canonical_path}'"))?;
     let mut std_info = FILE_STANDARD_INFO::default();
     unsafe {
         GetFileInformationByHandleEx(
@@ -1702,11 +1600,9 @@ pub fn capture_id_and_links(
 /// (identity query only), so a broker-only DACL on the file does
 /// not interfere.
 pub fn capture_file_id(canonical_path: &str) -> Result<FileId> {
-    let h = open_for_metadata(canonical_path).with_context(|| {
-        format!("open '{canonical_path}' for file_id")
-    })?;
-    file_id_from_handle(h.raw())
-        .with_context(|| format!("file_id '{canonical_path}'"))
+    let h = open_for_metadata(canonical_path)
+        .with_context(|| format!("open '{canonical_path}' for file_id"))?;
+    file_id_from_handle(h.raw()).with_context(|| format!("file_id '{canonical_path}'"))
 }
 
 /// Best-effort: locate the CURRENT path of a file by its captured
@@ -1719,8 +1615,7 @@ pub fn capture_file_id(canonical_path: &str) -> Result<FileId> {
 /// would re-expose a relocated secret).
 pub fn locate_by_file_id(file_id: &FileId) -> Option<String> {
     use windows::Win32::Storage::FileSystem::{
-        OpenFileById, ExtendedFileIdType, FILE_ID_128,
-        FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
+        ExtendedFileIdType, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, OpenFileById,
     };
     // Open the volume root the file lived on. We need a handle ON
     // the volume to anchor OpenFileById; the captured volume
@@ -1800,8 +1695,7 @@ unsafe fn build_explicit_only_acl(src: *mut ACL) -> Result<Vec<u8>> {
     let mut total = size_of::<ACL>();
     for i in 0..info.AceCount {
         let mut ace: *mut c_void = std::ptr::null_mut();
-        unsafe { GetAce(src, i, &mut ace) }
-            .map_err(|e| anyhow!("GetAce({i}): {e}"))?;
+        unsafe { GetAce(src, i, &mut ace) }.map_err(|e| anyhow!("GetAce({i}): {e}"))?;
         if ace.is_null() {
             bail!("GetAce({i}) returned null");
         }
@@ -1818,12 +1712,10 @@ unsafe fn build_explicit_only_acl(src: *mut ACL) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; total];
     let acl = buf.as_mut_ptr() as *mut ACL;
     unsafe {
-        InitializeAcl(acl, total as u32, src_rev)
-            .context("InitializeAcl(explicit-only)")?;
+        InitializeAcl(acl, total as u32, src_rev).context("InitializeAcl(explicit-only)")?;
         for (ace, sz) in explicit {
             // u32::MAX appends; copy the raw ACE bytes verbatim.
-            AddAce(acl, src_rev, u32::MAX, ace, sz as u32)
-                .context("AddAce(explicit)")?;
+            AddAce(acl, src_rev, u32::MAX, ace, sz as u32).context("AddAce(explicit)")?;
         }
     }
     Ok(buf)
@@ -1844,7 +1736,9 @@ mod tests {
             for inherit in [false, true] {
                 let d = build_broker_only_dacl(
                     "S-1-5-32-545", // BUILTIN\Users — any valid SID
-                    mask, inherit, None,
+                    mask,
+                    inherit,
+                    None,
                 )
                 .expect("build");
                 assert_eq!(d.buf[0], 2, "{mask:?} inherit={inherit}");
@@ -1860,18 +1754,12 @@ mod tests {
     #[test]
     fn marker_ace_round_trip() {
         let h: MarkerHash = std::array::from_fn(|i| i as u8);
-        let d = build_broker_only_dacl(
-            "S-1-5-21-1-2-3-1004",
-            AclMask::ReadDeny,
-            false,
-            Some(&h),
-        )
-        .unwrap();
+        let d = build_broker_only_dacl("S-1-5-21-1-2-3-1004", AclMask::ReadDeny, false, Some(&h))
+            .unwrap();
         // 4 broker ACEs + 1 marker.
         assert_eq!(ace_count(&d), 5);
         let aces = unsafe { walk_aces(d.as_ptr()) }.unwrap();
-        let m: Vec<_> =
-            aces.iter().filter_map(AceView::marker_hash).collect();
+        let m: Vec<_> = aces.iter().filter_map(AceView::marker_hash).collect();
         assert_eq!(m, vec![h], "marker hash not recovered");
         let deny = aces
             .iter()
@@ -1912,8 +1800,7 @@ mod tests {
         const UNPROT: u16 = 0x8004;
         let h: MarkerHash = [7u8; 32];
         // File(ReadDeny) with marker.
-        let rd = build_broker_only_dacl(g, AclMask::ReadDeny, false, Some(&h))
-            .unwrap();
+        let rd = build_broker_only_dacl(g, AclMask::ReadDeny, false, Some(&h)).unwrap();
         assert_eq!(
             classify_sd(&sd_of(&rd, PROT), &calib).unwrap(),
             StampClass::File(AclMask::ReadDeny, h)
@@ -1926,8 +1813,7 @@ mod tests {
         );
         // Broker shape, NO marker → StampedUnrecognized (NEVER
         // Unstamped — the marker-stripped fail-closed case).
-        let nm =
-            build_broker_only_dacl(g, AclMask::WriteDeny, false, None).unwrap();
+        let nm = build_broker_only_dacl(g, AclMask::WriteDeny, false, None).unwrap();
         assert_eq!(
             classify_sd(&sd_of(&nm, PROT), &calib).unwrap(),
             StampClass::StampedUnrecognized
@@ -1935,10 +1821,9 @@ mod tests {
         // Marker present but shape drifted (a stamp from a
         // DIFFERENT group SID) → StampedUnrecognized (NEVER
         // Unstamped — the marker is unforgeable).
-        let foreign = build_broker_only_dacl(
-            "S-1-5-21-9-9-9-9009", AclMask::ReadDeny, false, Some(&h),
-        )
-        .unwrap();
+        let foreign =
+            build_broker_only_dacl("S-1-5-21-9-9-9-9009", AclMask::ReadDeny, false, Some(&h))
+                .unwrap();
         assert_eq!(
             classify_sd(&sd_of(&foreign, PROT), &calib).unwrap(),
             StampClass::StampedUnrecognized
@@ -1950,10 +1835,8 @@ mod tests {
             StampClass::Unstamped
         );
         // Anything else (no marker, no shape match) → Unstamped.
-        let other = build_allow_dacl(&[Allow(
-            "S-1-5-32-545", Mask::FILE_GENERIC_READ, NO_INHERIT,
-        )])
-        .unwrap();
+        let other = build_allow_dacl(&[Allow("S-1-5-32-545", Mask::FILE_GENERIC_READ, NO_INHERIT)])
+            .unwrap();
         assert_eq!(
             classify_sd(&sd_of(&other, PROT), &calib).unwrap(),
             StampClass::Unstamped
@@ -1965,7 +1848,7 @@ mod tests {
         // Same SID twice (case-insensitive) → 1 ACE; first wins.
         let d = build_allow_dacl(&[
             Allow(SID_BUILTIN_ADMINS, Mask::FILE_ALL, NO_INHERIT),
-            Allow("s-1-5-32-544",     Mask::FILE_READ_EXEC, NO_INHERIT),
+            Allow("s-1-5-32-544", Mask::FILE_READ_EXEC, NO_INHERIT),
         ])
         .unwrap();
         assert_eq!(ace_count(&d), 1);
@@ -1974,14 +1857,10 @@ mod tests {
     #[test]
     fn broker_only_dacl_dedups_admins() {
         // group == Admins → 3 ACEs (group/SYSTEM/OWNER_RIGHTS), not 4.
-        let with = build_broker_only_dacl(
-            SID_BUILTIN_ADMINS, AclMask::ReadDeny, false, None,
-        )
-        .unwrap();
-        let without = build_broker_only_dacl(
-            "S-1-5-32-545", AclMask::ReadDeny, false, None,
-        )
-        .unwrap();
+        let with =
+            build_broker_only_dacl(SID_BUILTIN_ADMINS, AclMask::ReadDeny, false, None).unwrap();
+        let without =
+            build_broker_only_dacl("S-1-5-32-545", AclMask::ReadDeny, false, None).unwrap();
         assert_eq!(ace_count(&with), 3);
         assert_eq!(ace_count(&without), 4);
     }
@@ -1997,10 +1876,7 @@ mod tests {
     #[test]
     fn canonicalize_rejects_globs() {
         for p in ["C:\\foo\\*.txt", "C:\\foo\\bar?.txt"] {
-            assert!(
-                matches!(canonicalize_path(p), Err(CanonError::Glob)),
-                "{p}"
-            );
+            assert!(matches!(canonicalize_path(p), Err(CanonError::Glob)), "{p}");
         }
         assert!(matches!(
             canonicalize_path(r"C:\srt-win-no-such-path"),
@@ -2013,8 +1889,7 @@ mod tests {
         // The test binary's own path is a real file we definitely
         // can open.
         let exe = std::env::current_exe().unwrap();
-        let (canon, is_dir) =
-            canonicalize_path(&exe.display().to_string()).unwrap();
+        let (canon, is_dir) = canonicalize_path(&exe.display().to_string()).unwrap();
         assert!(canon.starts_with(r"\\?\"), "got {canon}");
         assert!(!is_dir);
         // Round-trip: canonicalizing the canonical path is a no-op.
@@ -2032,11 +1907,7 @@ mod tests {
     /// has to recognize and reject it.
     #[test]
     fn parent_at_volume_root_is_not_stampable() {
-        for p in [
-            r"\\?\C:\foo.txt",
-            r"\\?\C:\ProgramData",
-            r"\\?\D:\x",
-        ] {
+        for p in [r"\\?\C:\foo.txt", r"\\?\C:\ProgramData", r"\\?\D:\x"] {
             assert_eq!(
                 canonical_parent_of(p),
                 None,
@@ -2071,14 +1942,11 @@ mod tests {
 
     #[test]
     fn init_mutex_sa_builds() {
-        for g in [SID_BUILTIN_ADMINS, "S-1-5-21-1-2-3-1004"] {
-            let sa = build_init_mutex_sa(g)
-                .unwrap_or_else(|e| panic!("{g}: {e:#}"));
-            assert!(!sa.as_ptr().is_null());
-            // BA-dedup: 3 ACEs when group == Admins, else 4.
-            let want = if g == SID_BUILTIN_ADMINS { 3 } else { 4 };
-            assert_eq!(ace_count(&sa._acl), want, "group={g}");
-        }
+        let sa = build_init_mutex_sa().expect("build");
+        assert!(!sa.as_ptr().is_null());
+        // current_user / SY / BA / OWNER_RIGHTS = 4 ACEs (the
+        // current user is never SY/BA, so no dedup).
+        assert_eq!(ace_count(&sa._acl), 4);
     }
 
     #[test]
@@ -2089,13 +1957,9 @@ mod tests {
         // host denies SetNamedSecurityInfoW (non-admin without
         // SeRestorePrivilege on someone else's file) — the temp
         // dir is user-owned so this should pass even non-elevated.
-        let tmp = std::env::temp_dir().join(format!(
-            "srt-win-acl-rt-{}.tmp",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("srt-win-acl-rt-{}.tmp", std::process::id()));
         std::fs::write(&tmp, b"x").unwrap();
-        let (canon, _) =
-            canonicalize_path(&tmp.display().to_string()).unwrap();
+        let (canon, _) = canonicalize_path(&tmp.display().to_string()).unwrap();
         let before = capture_sd(&canon).unwrap();
         if let Err(e) = restore_sd(&canon, &before) {
             eprintln!("skipping capture_restore_round_trip: {e}");
@@ -2148,15 +2012,13 @@ mod tests {
             ("S-1-5-21-1-2-3-1003", 5),
         ] {
             let d =
-                build_parent_allow_list_dacl(group, "S-1-5-21-1-2-3-1000", None)
-                    .expect("build");
+                build_parent_allow_list_dacl(group, "S-1-5-21-1-2-3-1000", None).expect("build");
             assert_eq!(ace_count(&d), want_aces, "group={group}");
             // S-1-3-4 (OWNER_RIGHTS) in binary: rev=01
             // subauth-count=01 idauth=000000000003
             // subauth[0]=04000000.
             const OW: [u8; 12] = [
-                0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x04, 0x00,
-                0x00, 0x00,
+                0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x04, 0x00, 0x00, 0x00,
             ];
             assert!(
                 d.buf.windows(OW.len()).any(|w| w == OW),

@@ -1,38 +1,32 @@
-//! Restricted-token construction for the deny-only-group sandbox.
+//! Restricted-token construction for the runner→child lockdown.
 //!
 //! Token shape:
-//!   - `SidsToDisable = [<group_sid>, BUILTIN\Administrators]` — flips
-//!     them to `SE_GROUP_USE_FOR_DENY_ONLY` without touching the
-//!     restricting list.
+//!   - `SidsToDisable = [BUILTIN\Administrators]` — flips it to
+//!     `SE_GROUP_USE_FOR_DENY_ONLY` without touching the
+//!     restricting list. (The runner runs as `srt-sandbox`, so it
+//!     normally lacks Admins anyway; this is belt-and-braces for
+//!     elevated brokers and CI runners where the sandbox user may
+//!     have been added to Admins out-of-band.)
 //!   - `LUA_TOKEN` flag — token reads as a normal limited-user token
 //!     to NT components.
 //!   - All privileges deleted except `SeChangeNotifyPrivilege`.
 //!   - Integrity Level = Medium (same as a normal user process).
 //!   - No `RestrictingSids` array — that breaks Schannel/LSA RPC.
-//!
-//! WFP's `ALE_USER_ID` AccessCheck honours
-//! `SE_GROUP_USE_FOR_DENY_ONLY`, so an SDDL ACE
-//! `(A;;CC;;;<group_sid>)` matches only when the group is *enabled*
-//! — i.e. on the broker, never on the sandbox child.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::ffi::c_void;
 use std::mem::size_of;
 use windows::Win32::Foundation::{HANDLE, LUID};
 use windows::Win32::Security::{
-    AddAccessAllowedAce, AllocateAndInitializeSid, CreateRestrictedToken,
-    DuplicateTokenEx, FreeSid, GetLengthSid, GetTokenInformation,
-    InitializeAcl, LookupPrivilegeValueW, SecurityImpersonation,
-    SetTokenInformation, TokenDefaultDacl, TokenGroups, TokenIntegrityLevel,
-    TokenPrimary, TokenPrivileges, ACL, ACL_REVISION, LUA_TOKEN,
-    LUID_AND_ATTRIBUTES, PSID, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
-    TOKEN_ALL_ACCESS, TOKEN_DEFAULT_DACL, TOKEN_GROUPS,
-    TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES,
+    ACL, ACL_REVISION, AddAccessAllowedAce, AllocateAndInitializeSid, CreateRestrictedToken,
+    DuplicateTokenEx, FreeSid, GetLengthSid, GetTokenInformation, InitializeAcl, LUA_TOKEN,
+    LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, PSID, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
+    SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_DEFAULT_DACL, TOKEN_GROUPS,
+    TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TokenDefaultDacl,
+    TokenGroups, TokenIntegrityLevel, TokenPrimary, TokenPrivileges,
 };
 use windows::Win32::System::SystemServices::SE_GROUP_LOGON_ID;
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcessToken,
-};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::sid::LocalPsid;
 use crate::util::{pcwstr, wstr};
@@ -60,41 +54,19 @@ pub fn open_self_token() -> Result<HANDLE> {
     }
 }
 
-/// Build the restricted child token from `base`. When `flip_group`
-/// is `Some(sid)`, that SID is added to `SidsToDisable` alongside
-/// `BUILTIN\Administrators` — the deny-only-group shape. When
-/// `None`, only Administrators is disabled (the separate-sandbox-
-/// user runner path: the sandbox user is not a member of the
-/// discriminator group, so there is nothing to flip). Returns a
+/// Build the restricted child token from `base`. Returns a
 /// non-primary token; the caller duplicates to primary via
 /// [`to_primary`].
-pub fn make_sandbox_token(
-    base: HANDLE,
-    flip_group: Option<&str>,
-) -> Result<HANDLE> {
+pub fn make_sandbox_token(base: HANDLE) -> Result<HANDLE> {
     // SIDs to disable. `LocalPsid` is RAII over
     // `ConvertStringSidToSidW` and frees with `LocalFree` on drop —
     // the donor used raw `PSID` + `FreeSid` here, which is the wrong
     // free fn for that allocator.
-    //
-    // CI uses `flip_group == Some(BUILTIN\Administrators)` (the only
-    // SID that's both on the runner's token without a logout AND
-    // discriminator-shaped). Dedup so `CreateRestrictedToken`
-    // doesn't see the same SID twice in `SidsToDisable`.
-    let group;
     let admins = LocalPsid::from_string(SID_BUILTIN_ADMINS)?;
-    let mut psids: Vec<PSID> = vec![admins.as_psid()];
-    if let Some(gsid) = flip_group
-        && !gsid.eq_ignore_ascii_case(SID_BUILTIN_ADMINS)
-    {
-        group = LocalPsid::from_string(gsid)
-            .with_context(|| format!("parse group SID '{gsid}'"))?;
-        psids.push(group.as_psid());
-    }
-    let disable: Vec<SID_AND_ATTRIBUTES> = psids
-        .into_iter()
-        .map(|s| SID_AND_ATTRIBUTES { Sid: s, Attributes: 0 })
-        .collect();
+    let disable = [SID_AND_ATTRIBUTES {
+        Sid: admins.as_psid(),
+        Attributes: 0,
+    }];
 
     // Privileges to delete: everything in `base` except
     // SeChangeNotifyPrivilege.
@@ -106,18 +78,17 @@ pub fn make_sandbox_token(
             base,
             LUA_TOKEN,
             Some(&disable),
-            if to_delete.is_empty() { None } else { Some(&to_delete) },
+            if to_delete.is_empty() {
+                None
+            } else {
+                Some(&to_delete)
+            },
             None, // RestrictingSids — intentionally empty
             &mut out,
         )
-        .with_context(|| {
-            format!(
-                "CreateRestrictedToken(disable=[Admins{}])",
-                flip_group.map(|g| format!(",{g}")).unwrap_or_default()
-            )
-        })?;
+        .context("CreateRestrictedToken(disable=[Admins])")?;
     }
-    // `admins` / `group` LocalPsid drop here → LocalFree.
+    // `admins` LocalPsid drops here → LocalFree.
 
     // RAII-own `out` so a `?` from set_il/set_default_dacl below
     // closes it.
@@ -154,10 +125,8 @@ fn set_il(tok: HANDLE, rid: u32) -> Result<()> {
             Value: [0, 0, 0, 0, 0, 16],
         };
         let mut sid = PSID::default();
-        AllocateAndInitializeSid(
-            &ml_auth, 1, rid, 0, 0, 0, 0, 0, 0, 0, &mut sid,
-        )
-        .context("AllocateAndInitializeSid(mandatory label)")?;
+        AllocateAndInitializeSid(&ml_auth, 1, rid, 0, 0, 0, 0, 0, 0, 0, &mut sid)
+            .context("AllocateAndInitializeSid(mandatory label)")?;
         let tml = TOKEN_MANDATORY_LABEL {
             Label: SID_AND_ATTRIBUTES {
                 Sid: sid,
@@ -182,11 +151,10 @@ fn set_il(tok: HANDLE, rid: u32) -> Result<()> {
 /// logon session. The donor leaked the SYSTEM SID here; this version
 /// uses [`LocalPsid`] so it's freed on return.
 ///
-/// We deliberately keep the **logon SID** grant rather than switching
-/// it to the discriminator group — switching would prevent siblings
-/// inside the sandbox (e.g. a parallel build's worker processes) from
-/// opening each other's pipes/mutexes, since they all hold the group
-/// deny-only.
+/// We deliberately keep the **logon SID** grant rather than narrowing
+/// it — siblings inside the sandbox (e.g. a parallel build's worker
+/// processes) need to open each other's pipes/mutexes, and they
+/// share the runner's logon SID.
 fn set_default_dacl(tok: HANDLE, base: HANDLE) -> Result<()> {
     let system = LocalPsid::from_string("S-1-5-18")?;
 
@@ -194,10 +162,7 @@ fn set_default_dacl(tok: HANDLE, base: HANDLE) -> Result<()> {
     let groups_buf = get_token_info(base, TokenGroups)?;
     let logon = unsafe {
         let tg = &*(groups_buf.as_ptr() as *const TOKEN_GROUPS);
-        let arr = std::slice::from_raw_parts(
-            tg.Groups.as_ptr(),
-            tg.GroupCount as usize,
-        );
+        let arr = std::slice::from_raw_parts(tg.Groups.as_ptr(), tg.GroupCount as usize);
         arr.iter()
             .find(|g| g.Attributes & (SE_GROUP_LOGON_ID as u32) != 0)
             .map(|g| g.Sid)
@@ -218,8 +183,7 @@ fn set_default_dacl(tok: HANDLE, base: HANDLE) -> Result<()> {
     let mut buf = vec![0u8; total];
     let acl = buf.as_mut_ptr() as *mut ACL;
     unsafe {
-        InitializeAcl(acl, total as u32, ACL_REVISION)
-            .context("InitializeAcl(default DACL)")?;
+        InitializeAcl(acl, total as u32, ACL_REVISION).context("InitializeAcl(default DACL)")?;
         // GENERIC_ALL.
         const GENERIC_ALL: u32 = 0x1000_0000;
         for s in &sids {
@@ -244,9 +208,7 @@ fn get_token_info(tok: HANDLE, cls: TOKEN_INFORMATION_CLASS) -> Result<Vec<u8>> 
         let mut len = 0u32;
         let _ = GetTokenInformation(tok, cls, None, 0, &mut len);
         if len == 0 {
-            return Err(anyhow!(
-                "GetTokenInformation({cls:?}) sizing returned 0"
-            ));
+            return Err(anyhow!("GetTokenInformation({cls:?}) sizing returned 0"));
         }
         let mut buf = vec![0u8; len as usize];
         GetTokenInformation(
@@ -262,10 +224,7 @@ fn get_token_info(tok: HANDLE, cls: TOKEN_INFORMATION_CLASS) -> Result<Vec<u8>> 
 }
 
 /// Every privilege LUID in `base` except those named in `keep`.
-fn privileges_except(
-    base: HANDLE,
-    keep: &[&str],
-) -> Result<Vec<LUID_AND_ATTRIBUTES>> {
+fn privileges_except(base: HANDLE, keep: &[&str]) -> Result<Vec<LUID_AND_ATTRIBUTES>> {
     let keep_luids: Vec<LUID> = keep
         .iter()
         .filter_map(|n| {
@@ -278,16 +237,13 @@ fn privileges_except(
     let buf = get_token_info(base, TokenPrivileges)?;
     unsafe {
         let tp = &*(buf.as_ptr() as *const TOKEN_PRIVILEGES);
-        let arr = std::slice::from_raw_parts(
-            tp.Privileges.as_ptr(),
-            tp.PrivilegeCount as usize,
-        );
+        let arr = std::slice::from_raw_parts(tp.Privileges.as_ptr(), tp.PrivilegeCount as usize);
         Ok(arr
             .iter()
             .filter(|p| {
-                !keep_luids.iter().any(|k| {
-                    k.LowPart == p.Luid.LowPart && k.HighPart == p.Luid.HighPart
-                })
+                !keep_luids
+                    .iter()
+                    .any(|k| k.LowPart == p.Luid.LowPart && k.HighPart == p.Luid.HighPart)
             })
             .map(|p| LUID_AND_ATTRIBUTES {
                 Luid: p.Luid,
@@ -304,10 +260,8 @@ mod tests {
 
     #[test]
     fn restricted_token_builds() {
-        // Group SID is BUILTIN\Users — always present, so the test
-        // doesn't depend on the discriminator group being installed.
         let base = open_self_token().expect("open_self_token");
-        let r = make_sandbox_token(base, Some("S-1-5-32-545"));
+        let r = make_sandbox_token(base);
         unsafe {
             let _ = CloseHandle(base);
         }
@@ -322,8 +276,7 @@ mod tests {
     #[test]
     fn privileges_except_keeps_change_notify() {
         let base = open_self_token().expect("open_self_token");
-        let to_delete =
-            privileges_except(base, &["SeChangeNotifyPrivilege"]).unwrap();
+        let to_delete = privileges_except(base, &["SeChangeNotifyPrivilege"]).unwrap();
         // Resolve SeChangeNotifyPrivilege's LUID and assert it's NOT
         // in the deletion set.
         let mut keep = LUID::default();
@@ -333,8 +286,9 @@ mod tests {
             let _ = CloseHandle(base);
         }
         assert!(
-            !to_delete.iter().any(|p| p.Luid.LowPart == keep.LowPart
-                && p.Luid.HighPart == keep.HighPart),
+            !to_delete
+                .iter()
+                .any(|p| p.Luid.LowPart == keep.LowPart && p.Luid.HighPart == keep.HighPart),
             "SeChangeNotifyPrivilege must not be in the deletion set"
         );
     }
