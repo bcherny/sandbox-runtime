@@ -49,11 +49,7 @@ import {
   revokeWindowsAcl,
   getWindowsSandboxUserStatus,
   getWindowsSandboxCaCert,
-  WINDOWS_ACL_PATH_OK,
-  WINDOWS_ACL_PARENT_OK,
-  DEFAULT_WINDOWS_GROUP_NAME,
   DEFAULT_WINDOWS_PROXY_PORT_RANGE,
-  type WindowsGroupRef,
 } from './windows-sandbox-utils.js'
 import {
   getDefaultWritePaths,
@@ -101,22 +97,14 @@ let mitmCA: MitmCA | undefined
 let proxyAuthToken: string | undefined
 // Windows: the resolved access set that was actually applied at
 // initialize(). `undefined` means no stamp/grant was applied
-// (gates passing `--holder-pid` to exec — which engages the
-// per-exec dir/file fence — and running `acl restore`/`acl revoke`
-// at reset()).
+// (gates running `acl restore`/`acl revoke` at reset()).
 let windowsFsStampedSet:
   | ReturnType<typeof computeWindowsFsAccessSet>
   | undefined
-// The group reference that was passed to `srt-win acl stamp`.
-// reset() restores against THIS, not the current config — a
-// group change between stamp and restore would otherwise
-// target the wrong group's broker DACL.
-let windowsFsStampedGroup: WindowsGroupRef | undefined
-// SIDs captured at initialize() under `asSandboxUser`: the sandbox
-// user (revoke target) and the real user (stamp trustee). reset()
-// uses these so a config change between init and reset can't strand
-// state under a different SID.
-let windowsFsSbUserSids: { sb: string } | undefined
+// The sandbox user SID captured at initialize(). reset() uses this
+// so a config change between init and reset can't strand ACEs
+// under a different SID.
+let windowsFsSbUserSid: string | undefined
 // The RAW config inputs that produced `windowsFsStampedSet`.
 // updateConfig() compares these (not the resolved set) so it never
 // re-expands globs — see `sameWindowsStampSet`.
@@ -420,143 +408,135 @@ async function initialize(
   // Register cleanup handlers first time
   registerCleanup()
 
-  // Windows: apply the file-deny stamp set BEFORE any sandboxed
-  // child can be spawned. Synchronous (spawnSync) and independent
-  // of the network proxies, so do it here rather than inside the
-  // initializationPromise. Throws on any failure (including a
-  // partial — exit 2 means at least one input was skipped):
-  // fail-closed at session start.
+  // Windows: validate provisioning + filesystem config BEFORE any
+  // sandboxed child can be spawned. Doing this at initialize() (not
+  // wrap-time) means the host gets a single actionable error before
+  // any per-exec work happens, instead of exit-15 on every command.
   if (getPlatform() === 'windows') {
-    // Separate-user opt-in: refuse early when the config asks for
-    // it but the account isn't provisioned. Doing this at
-    // initialize() (not wrap-time) means the host gets a single
-    // actionable error before any per-exec work happens, instead of
-    // exit-15 on every command.
-    if (runtimeConfig.windows?.asSandboxUser) {
-      const u = getWindowsSandboxUserStatus()
-      if (!u.provisioned || !u.credPresent) {
+    const allowWeak = runtimeConfig.windows?.allowWeakSandbox ?? false
+    const u = getWindowsSandboxUserStatus()
+    if ((!u.provisioned || !u.credPresent) && !allowWeak) {
+      config = undefined
+      throw new Error(
+        `Windows sandbox user is not provisioned (user=` +
+          `${u.provisioned}, cred=${u.credPresent}). Run \`npx ` +
+          `sandbox-runtime windows-install\` (one UAC prompt) to ` +
+          `provision it. Set windows.allowWeakSandbox to run ` +
+          `UNSANDBOXED as a dev/CI escape (NOT a security mode).`,
+      )
+    }
+    // schannel-level trust under the sandbox user is install-time
+    // (cert lifecycle = sandbox-user lifecycle), not per-session.
+    // System32 curl / IWR / .NET / default-backend git only trust
+    // what's in the sandbox user's `CurrentUser\Root` — which
+    // `srt-win exec` does not (and must not) write. Compare
+    // thumbprints so a stale install-time CA doesn't pass the gate
+    // while schannel rejects the session's proxy-minted leaves.
+    if (runtimeConfig.network.tlsTerminate && mitmCA && !allowWeak) {
+      const installed = getWindowsSandboxCaCert(u)
+      const sessionThumb = new X509Certificate(mitmCA.certPem).fingerprint
+        .replace(/:/g, '')
+        .toUpperCase()
+      if (!installed) {
         config = undefined
         throw new Error(
-          `windows.asSandboxUser is set but the sandbox user is not ` +
-            `provisioned (user=${u.provisioned}, cred=${u.credPresent}). ` +
-            `Run \`npx sandbox-runtime windows-install\` (one UAC ` +
-            `prompt) to provision it.`,
+          `tlsTerminate on Windows requires the sandbox to be ` +
+            `installed with this CA (thumb=${sessionThumb}): run ` +
+            `\`srt-win user trust-ca ${mitmCA.certPath}\`. Per-exec ` +
+            `installs into the sandbox user's Root store are not ` +
+            `supported.`,
         )
       }
-      // schannel-level trust under the sandbox user is install-time
-      // (cert lifecycle = sandbox-user lifecycle), not per-session.
-      // The env-var trust layer covers OpenSSL clients regardless,
-      // but System32 curl / IWR / .NET / default-backend git only
-      // trust what's in the sandbox user's `CurrentUser\Root` —
-      // which `srt-win exec` does not (and must not) write. Gate
-      // only on `asSandboxUser`: the same-user path lands on the
-      // REAL user's Root, which is out of scope (env-var trust
-      // only). Compare thumbprints so a stale install-time CA
-      // doesn't pass the gate while schannel rejects the session's
-      // proxy-minted leaves.
-      if (runtimeConfig.network.tlsTerminate && mitmCA) {
-        const installed = getWindowsSandboxCaCert(u)
-        const sessionThumb = new X509Certificate(mitmCA.certPem).fingerprint
-          .replace(/:/g, '')
-          .toUpperCase()
-        if (!installed) {
-          config = undefined
-          throw new Error(
-            `tlsTerminate with windows.asSandboxUser requires the ` +
-              `sandbox to be installed with this CA (thumb=` +
-              `${sessionThumb}): run \`srt-win user trust-ca ` +
-              `${mitmCA.certPath}\`. Per-exec installs into the ` +
-              `sandbox user's Root store are not supported.`,
-          )
-        }
-        if (installed.thumb !== sessionThumb) {
-          config = undefined
-          throw new Error(
-            `tlsTerminate with windows.asSandboxUser: the sandbox's ` +
-              `installed CA (thumb=${installed.thumb}) doesn't match ` +
-              `this session's CA (thumb=${sessionThumb}). Run ` +
-              `\`srt-win user trust-ca ${mitmCA.certPath}\` to ` +
-              `update it.`,
-          )
-        }
+      if (installed.thumb !== sessionThumb) {
+        config = undefined
+        throw new Error(
+          `tlsTerminate on Windows: the sandbox's installed CA ` +
+            `(thumb=${installed.thumb}) doesn't match this ` +
+            `session's CA (thumb=${sessionThumb}). Run \`srt-win ` +
+            `user trust-ca ${mitmCA.certPath}\` to update it.`,
+        )
       }
     }
-    try {
-      const acc = computeWindowsFsAccessSet(runtimeConfig)
-      const group = getWindowsGroupRef()
-      const asSbUser = runtimeConfig.windows?.asSandboxUser ?? false
-      // Under separate-user, grant FIRST so the sandbox user has
-      // working-tree access by the time the stamp runs (the stamp
-      // PROTECTEDs paths inside it). The two are independent
-      // refcounted state-DB sets keyed on the same holder PID.
-      let sids: { sb: string } | undefined
-      if (asSbUser) {
-        const u = getWindowsSandboxUserStatus()
+    // Filesystem grants/denies — additive sandbox-user ACEs.
+    // Skipped under `allowWeakSandbox` (the user isn't provisioned,
+    // there's no <sb-SID> to key the ACEs on, and the per-exec
+    // `--allow-weak-sandbox` runs the child unsandboxed anyway —
+    // applying FS rules would be misleading).
+    if (allowWeak) {
+      logForDebugging(
+        '[Sandbox Windows] allowWeakSandbox: skipping FS ' +
+          'grant/stamp (no sandbox user to key ACEs on)',
+      )
+      // Record raw inputs so updateConfig()'s same-set check
+      // doesn't false-warn on the first call.
+      windowsFsRawInputs = rawWindowsFsInputs(runtimeConfig)
+    } else
+      try {
+        const acc = computeWindowsFsAccessSet(runtimeConfig)
+        // `u` was fetched once above for the provisioning gate; the
+        // same status carries the SID — don't re-spawn `srt-win user
+        // status` here.
         if (!u.sid) {
           throw new Error(
-            'windows.asSandboxUser: sandbox user SID missing from ' +
-              '`srt-win user status` (provisioned but in an inconsistent state)',
+            'sandbox user SID missing from `srt-win user status` ' +
+              '(provisioned but in an inconsistent state)',
           )
         }
-        sids = { sb: u.sid }
+        const sb = u.sid
         // Record module-level state BEFORE the first acl call so the
         // catch's best-effort revoke/restore can address whatever
         // partially landed.
-        windowsFsSbUserSids = sids
+        windowsFsSbUserSid = sb
+        // Grant FIRST so the sandbox user has working-tree access by
+        // the time the deny stamp runs. The two are independent
+        // refcounted state-DB sets keyed on the same holder PID.
         if (acc.grantRead.length > 0 || acc.grantWrite.length > 0) {
           grantWindowsAcl({
-            group,
-            sandboxUserSid: sids.sb,
+            sandboxUserSid: sb,
             read: acc.grantRead,
             write: acc.grantWrite,
           })
         }
+        if (acc.denyRead.length > 0 || acc.denyWrite.length > 0) {
+          stampWindowsAcl({
+            sandboxUserSid: sb,
+            denyRead: acc.denyRead,
+            denyWrite: acc.denyWrite,
+          })
+        }
+        // Only record when something was actually applied — gates
+        // running revoke/restore at reset(). Recorded AFTER success —
+        // the catch below clears `config`, and a non-undefined
+        // stampedSet would leave reset()/updateConfig() seeing state
+        // that never landed.
+        const anyApplied =
+          acc.grantRead.length > 0 ||
+          acc.grantWrite.length > 0 ||
+          acc.denyRead.length > 0 ||
+          acc.denyWrite.length > 0
+        if (anyApplied) {
+          windowsFsStampedSet = acc
+          logForDebugging(
+            `[Sandbox Windows] fs applied: ` +
+              `${acc.grantWrite.length} grantWrite, ` +
+              `${acc.grantRead.length} grantRead, ` +
+              `${acc.denyRead.length} denyRead, ` +
+              `${acc.denyWrite.length} denyWrite`,
+          )
+        }
+        windowsFsRawInputs = rawWindowsFsInputs(runtimeConfig)
+      } catch (e) {
+        // Best-effort release of whatever WAS applied before the
+        // failure (exit-2 partial stamps/grants the resolvable
+        // inputs; harmless if nothing was — no holds for this PID).
+        if (windowsFsSbUserSid) {
+          revokeWindowsAcl({ sandboxUserSid: windowsFsSbUserSid })
+          restoreWindowsAcl({ sandboxUserSid: windowsFsSbUserSid })
+        }
+        windowsFsSbUserSid = undefined
+        config = undefined
+        throw e
       }
-      if (acc.denyRead.length > 0 || acc.denyWrite.length > 0) {
-        stampWindowsAcl({
-          group,
-          denyRead: acc.denyRead,
-          denyWrite: acc.denyWrite,
-          ...(asSbUser && sids ? { sandboxUserSid: sids.sb } : {}),
-        })
-      }
-      // Only record when something was actually applied — gates
-      // passing `--holder-pid` to exec (per-exec deny self-registers
-      // under its own PID when there is no session-level holder) and
-      // running revoke/restore at reset(). Recorded AFTER success —
-      // the catch below clears `config`, and a non-undefined
-      // stampedSet would leave reset()/updateConfig() seeing state
-      // that never landed.
-      const anyApplied =
-        acc.grantRead.length > 0 ||
-        acc.grantWrite.length > 0 ||
-        acc.denyRead.length > 0 ||
-        acc.denyWrite.length > 0
-      if (anyApplied) {
-        windowsFsStampedSet = acc
-        windowsFsStampedGroup = group
-        logForDebugging(
-          `[Sandbox Windows] fs applied: ` +
-            `${acc.grantWrite.length} grantWrite, ` +
-            `${acc.grantRead.length} grantRead, ` +
-            `${acc.denyRead.length} denyRead, ` +
-            `${acc.denyWrite.length} denyWrite`,
-        )
-      }
-      windowsFsRawInputs = rawWindowsFsInputs(runtimeConfig)
-    } catch (e) {
-      // Best-effort release of whatever WAS applied before the
-      // failure (exit-2 partial stamps/grants the resolvable
-      // inputs; harmless if nothing was — no holds for this PID).
-      const g = getWindowsGroupRef()
-      if (windowsFsSbUserSids) {
-        revokeWindowsAcl({ group: g, sandboxUserSid: windowsFsSbUserSids.sb })
-      }
-      restoreWindowsAcl({ group: g, sandboxUserSid: windowsFsSbUserSids?.sb })
-      windowsFsSbUserSids = undefined
-      config = undefined
-      throw e
-    }
   }
 
   // Initialize network infrastructure
@@ -641,17 +621,6 @@ function isSupportedPlatform(): boolean {
   return platform === 'macos' || platform === 'windows'
 }
 
-/**
- * Resolve the Windows group reference from config. Used by both the
- * dependency check and `wrapWithSandbox` so they agree.
- */
-function getWindowsGroupRef(): WindowsGroupRef {
-  return {
-    groupName: config?.windows?.groupName ?? DEFAULT_WINDOWS_GROUP_NAME,
-    groupSid: config?.windows?.groupSid,
-  }
-}
-
 function isSandboxingEnabled(): boolean {
   // Sandboxing is enabled if config has been set (via initialize())
   return config !== undefined
@@ -692,8 +661,8 @@ function checkDependencies(ripgrepConfig?: {
     warnings.push(...linuxDeps.warnings)
   } else if (platform === 'windows') {
     const winDeps = checkWindowsDependencies(
-      getWindowsGroupRef(),
       config?.windows?.wfpSublayerGuid,
+      config?.windows?.allowWeakSandbox,
     )
     errors.push(...winDeps.errors)
     warnings.push(...winDeps.warnings)
@@ -781,13 +750,6 @@ function getCredentialDenyReadPaths(
 ): string[] {
   const files = credentials?.files ?? []
   return [...new Set(files.filter(f => f.mode === 'deny').map(f => f.path))]
-}
-
-/** Order-insensitive string-set equality. */
-function setEq(a: readonly string[], b: readonly string[]): boolean {
-  if (a.length !== b.length) return false
-  const bs = new Set(b)
-  return a.every(v => bs.has(v))
 }
 
 /**
@@ -899,28 +861,15 @@ function getFsWriteConfig(): FsWriteRestrictionConfig {
  * Build the Windows file-access set (deny stamps + sandbox-user
  * grants) from `runtimeConfig`. Globs are expanded to concrete
  * paths (point-in-time — a path appearing after this returns is NOT
- * covered). Directory handling is per-mode (see below). Throws on
- * any unsupported config field that would otherwise be silently
- * dropped.
+ * covered). Directory targets are accepted (the `(OI)(CI)` ACEs
+ * cover the subtree).
  *
- * `denyRead` ← `filesystem.denyRead` ∪ `credentials`-derived deny
- *              paths (via {@link getCredentialDenyReadPaths}).
- * `denyWrite` ← `filesystem.denyWrite`.
- *
- * Under the **same-user model** (the default), `allowRead` /
- * `allowWrite` are not supported (throws if non-empty so the
- * caller never silently runs with a weaker-than-configured policy)
- * — the same-user backend is deny-listed only.
- *
- * Under the **separate-user model** (`windows.asSandboxUser`), the
- * sandbox user has no inherent rights on real-user-owned files,
+ * The sandbox user has no inherent rights on real-user-owned files,
  * so `allowWrite` (the working-tree roots) becomes a per-session
  * `MODIFY_NO_FDC` ALLOW ACE for `<sb-SID>`, `allowRead` a
  * `READ|EXECUTE` ALLOW ACE, and `denyRead`/`denyWrite` become an
  * explicit DENY ACE for `<sb-SID>` on the target plus a
- * `(OI)(CI) FILE_DELETE_CHILD` DENY on its parent. Directory
- * targets are accepted in this mode (the `(OI)(CI)` ACEs cover the
- * subtree).
+ * `(OI)(CI) FILE_DELETE_CHILD` DENY on its parent.
  */
 function computeWindowsFsAccessSet(c: SandboxRuntimeConfig): {
   grantRead: string[]
@@ -938,25 +887,7 @@ function computeWindowsFsAccessSet(c: SandboxRuntimeConfig): {
   if (fs?.disabled) {
     return { grantRead: [], grantWrite: [], denyRead: [], denyWrite: [] }
   }
-  const asSbUser = c.windows?.asSandboxUser ?? false
-  if (!asSbUser) {
-    if (fs?.allowRead?.length) {
-      throw new Error(
-        `filesystem.allowRead is not supported on Windows without ` +
-          `windows.asSandboxUser. Remove the entries or narrow ` +
-          `filesystem.denyRead to exclude them.`,
-      )
-    }
-    if (fs?.allowWrite?.length) {
-      throw new Error(
-        `filesystem.allowWrite is not supported on Windows without ` +
-          `windows.asSandboxUser — the same-user backend is deny-listed ` +
-          `only. Remove the allowWrite entries or set windows.asSandboxUser.`,
-      )
-    }
-  }
-  const expand = (p: readonly string[]) =>
-    expandWindowsFsDenyPaths(p, { allowDirs: asSbUser })
+  const expand = expandWindowsFsDenyPaths
   const denyRead = expand([
     ...new Set([
       ...(fs?.denyRead ?? []),
@@ -965,14 +896,12 @@ function computeWindowsFsAccessSet(c: SandboxRuntimeConfig): {
   ])
   const denyWrite = expand(fs?.denyWrite ?? [])
   return {
-    // Grants are separate-user-mode only — same-user already has
-    // full host-user access (and `allowRead`/`allowWrite` threw
-    // above). `allowRead` under SandboxUser also serves as
-    // `allowWithinDeny`: a file under a denied dir gets an explicit
-    // ACE for the sandbox user, overriding what it would inherit
-    // from the PROTECTED parent.
-    grantRead: asSbUser ? expand(fs?.allowRead ?? []) : [],
-    grantWrite: asSbUser ? expand(fs?.allowWrite ?? []) : [],
+    // `allowRead` also serves as `allowWithinDeny`: a file under a
+    // denied dir gets an explicit ALLOW ACE for the sandbox user,
+    // and explicit DENY on the parent doesn't override it because
+    // the recompose chokepoint orders deny-before-allow per-path.
+    grantRead: expand(fs?.allowRead ?? []),
+    grantWrite: expand(fs?.allowWrite ?? []),
     denyRead,
     denyWrite,
   }
@@ -990,7 +919,6 @@ function rawWindowsFsInputs(c: SandboxRuntimeConfig) {
   // injectHosts), so a network-only updateConfig hits the cache.
   return {
     disabled: c.filesystem.disabled ?? false,
-    asSbUser: c.windows?.asSandboxUser ?? false,
     denyRead: [...c.filesystem.denyRead],
     denyWrite: [...c.filesystem.denyWrite],
     allowRead: [...(c.filesystem.allowRead ?? [])],
@@ -999,13 +927,18 @@ function rawWindowsFsInputs(c: SandboxRuntimeConfig) {
   }
 }
 
+function setEq(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false
+  const s = new Set(a)
+  return b.every(x => s.has(x))
+}
+
 function sameRawWindowsFsInputs(
   a: ReturnType<typeof rawWindowsFsInputs>,
   b: ReturnType<typeof rawWindowsFsInputs>,
 ): boolean {
   return (
     a.disabled === b.disabled &&
-    a.asSbUser === b.asSbUser &&
     setEq(a.denyRead, b.denyRead) &&
     setEq(a.denyWrite, b.denyWrite) &&
     setEq(a.allowRead, b.allowRead) &&
@@ -1384,46 +1317,33 @@ async function wrapWithSandboxArgv(
     // Per-exec FILE denies (customConfig only — the session-level
     // config's denies were already stamped at initialize()).
     // Unlike the session-level set, paths are passed through
-    // VERBATIM (normalized only): no glob expansion, no
-    // existsSync filter. `srt-win exec`'s
-    // `canonicalize_deny_targets` is the authority — it
-    // hard-fails on glob/dir/nonexistent so a missing path is a
-    // visible caller error, not a silent skip (the session-level
-    // expand-and-drop-missing was for tolerant point-in-time
-    // globs at init; per-exec is "deny THIS one command" and a
-    // path that doesn't resolve is a bug the caller must see).
+    // VERBATIM (normalized only): no glob expansion, no existsSync
+    // filter. `srt-win exec`'s `canonicalize_ace_targets` is the
+    // authority — it hard-fails on glob/nonexistent so a missing
+    // path is a visible caller error, not a silent skip (per-exec
+    // is "deny THIS one command" and a path that doesn't resolve
+    // is a bug the caller must see).
     //
     // The dedup against `windowsFsStampedSet` is an OPTIMIZATION,
     // not a correctness gate: re-stamping a session-held path
-    // under the exec's distinct holder is refcount-safe but
-    // wastes a SetSecurityInfo round-trip. The mask-escalation /
-    // hardlink-alias guard lives in srt-win's `ensure_stamped`
-    // (`refuse_escalation = true`), NOT here — canonical-path
-    // identity and concurrent holders are only visible to Rust.
+    // under the exec's distinct holder is refcount-safe but wastes
+    // a SetSecurityInfo round-trip.
     //
     // filesystem.disabled bypasses ALL filesystem rule generation
     // — including credential-derived file denies — same ordering
     // as session-level `computeWindowsFsAccessSet` (credential ENV
     // scrubbing is independent and still applied at wrap time).
-    // allowRead/allowWrite throw, also matching session-level:
-    // the Windows file-deny sandbox is deny-only.
+    // Per-exec allowRead/allowWrite throw — `srt-win exec` only
+    // exposes `--deny-*`; per-exec grants are not implemented.
     const fsCfg = customConfig?.filesystem
     let perExecDenyRead: string[] = []
     let perExecDenyWrite: string[] = []
     if (!fsCfg?.disabled) {
-      if (fsCfg?.allowRead?.length) {
+      if (fsCfg?.allowRead?.length || fsCfg?.allowWrite?.length) {
         throw new Error(
-          `Per-exec filesystem.allowRead (re-allow within denyRead) is ` +
-            `not supported on Windows. Remove the entries or narrow ` +
-            `filesystem.denyRead to exclude them.`,
-        )
-      }
-      if (fsCfg?.allowWrite?.length) {
-        throw new Error(
-          `Per-exec filesystem.allowWrite is not supported on Windows — ` +
-            `the Windows sandbox is deny-listed only (the child writes ` +
-            `wherever the host user can, minus filesystem.denyWrite). ` +
-            `Remove the allowWrite entries.`,
+          `Per-exec filesystem.allowRead/allowWrite is not supported ` +
+            `on Windows — \`srt-win exec\` only exposes per-exec ` +
+            `denies. Set them at the session level (initialize()).`,
         )
       }
       const rawRead = [
@@ -1432,10 +1352,7 @@ async function wrapWithSandboxArgv(
       ]
       const rawWrite = fsCfg?.denyWrite ?? []
       // Skip on the dominant path (no per-exec fs or
-      // credential-file deny) — this used to call
-      // `computeWindowsFsAccessSet` (glob walk + statSync per
-      // match) on every exec, including with
-      // `customConfig === undefined`.
+      // credential-file deny).
       if (rawRead.length > 0 || rawWrite.length > 0) {
         const sessRead = new Set(windowsFsStampedSet?.denyRead ?? [])
         const sessWrite = new Set(windowsFsStampedSet?.denyWrite ?? [])
@@ -1463,25 +1380,15 @@ async function wrapWithSandboxArgv(
     // `computeWindowsFsAccessSet`.
     return wrapCommandWithSandboxWindows({
       command,
-      group: getWindowsGroupRef(),
       sublayerGuid: config?.windows?.wfpSublayerGuid,
       httpProxyPort: hasNetworkConfig ? getProxyPort() : undefined,
       socksProxyPort: hasNetworkConfig ? getSocksProxyPort() : undefined,
       proxyAuthToken: hasNetworkConfig ? proxyAuthToken : undefined,
       unsetEnvVars: credentialRestrictions.unsetEnvVars,
       setEnvVars: credentialRestrictions.setEnvVars,
-      // Engage the session-level fence only when this session
-      // actually stamped — keeps `srt-win exec` standalone (no
-      // state-DB dependency) when no file-deny is configured. The
-      // per-exec deny below opens its own fence under the exec's
-      // own PID regardless.
-      holderPid: windowsFsStampedSet ? process.pid : undefined,
       denyRead: perExecDenyRead,
       denyWrite: perExecDenyWrite,
-      // Opt-in two-hop separate-user launch. Additive — defaults
-      // false, the same-user deny-only-group path is unchanged.
-      // Provisioning was checked at initialize().
-      asSandboxUser: config?.windows?.asSandboxUser ?? false,
+      allowWeakSandbox: config?.windows?.allowWeakSandbox ?? false,
       caCertPath: mitmCA?.trustBundlePath,
       binShell: parseWindowsBinShell(binShell),
     })
@@ -1520,39 +1427,19 @@ function getConfig(): SandboxRuntimeConfig | undefined {
  *
  * Filesystem changes (denyRead/denyWrite) are NOT applied live:
  * macOS bakes them into the seatbelt profile at wrap time, and
- * Windows applies the ACL stamp once at `initialize()` (a live
- * swap would mean releasing all of this holder's claims and
- * re-stamping, which opens an unprotected window). To change FS
- * restrictions, `reset()` then `initialize()` with the new
- * config; on Windows, calling this with a config whose file-deny
- * inputs (`filesystem.denyRead`/`denyWrite`, `credentials.files`)
- * differ from those passed at `initialize()` logs a warning and
- * the stamped set stays as-is.
- *
  * @param newConfig - The new configuration to use
  */
 function updateConfig(newConfig: SandboxRuntimeConfig): void {
   if (
     getPlatform() === 'windows' &&
     config &&
-    (newConfig.windows?.groupSid !== config.windows?.groupSid ||
-      newConfig.windows?.groupName !== config.windows?.groupName)
-  ) {
-    throw new Error(
-      'Changing the Windows sandbox group requires reset() and ' +
-        're-initialize().',
-    )
-  }
-  if (
-    getPlatform() === 'windows' &&
-    config &&
     !sameWindowsStampSet(newConfig)
   ) {
     logForDebugging(
-      `[Sandbox Windows] updateConfig: the resolved file-deny set ` +
-        `(filesystem.denyRead/denyWrite ∪ credentials.files) changed but ` +
-        `the ACL stamp is session-wide — call reset() then initialize() ` +
-        `to apply. The previously-stamped set stays in effect.`,
+      `[Sandbox Windows] updateConfig: the resolved file-access set ` +
+        `(filesystem.* ∪ credentials.files) changed but the ACL ` +
+        `stamp/grant is session-wide — call reset() then initialize() ` +
+        `to apply. The previously-applied set stays in effect.`,
       { level: 'warn' },
     )
   }
@@ -1697,62 +1584,31 @@ function forceCloseHttpServer(
 }
 
 async function reset(): Promise<void> {
-  // Windows: release this session's file-deny stamps. Best-effort
-  // — log anomalies (relocated/missing/tampered/…) rather than
-  // throw, so teardown always completes. The on-disk hash-ACE
-  // marker means a stamp left in place is recoverable later via
-  // `srt-win acl recover`.
-  if (windowsFsStampedSet) {
-    const group = windowsFsStampedGroup ?? getWindowsGroupRef()
-    if (windowsFsSbUserSids) {
-      const rv = revokeWindowsAcl({
-        group,
-        sandboxUserSid: windowsFsSbUserSids.sb,
-      })
-      for (const e of rv ?? []) {
-        if (e.status !== 'revoked' && e.status !== 'stillHeld') {
-          logForDebugging(
-            `[Sandbox Windows] grant revoke: '${e.path}' ${e.status}`,
-            { level: 'warn' },
-          )
-        }
+  // Windows: release this session's sandbox-user ACEs. Best-effort
+  // — log anomalies rather than throw, so teardown always
+  // completes. Leftover ACEs are recoverable later via
+  // `srt-win acl recover` (which sweeps by trustee SID).
+  if (windowsFsStampedSet && windowsFsSbUserSid) {
+    const sb = windowsFsSbUserSid
+    const log = (kind: string, e: { path: string; status: string }) => {
+      if (e.status !== 'revoked' && e.status !== 'stillHeld') {
+        logForDebugging(
+          `[Sandbox Windows] ${kind}: '${e.path}' ${e.status} — ` +
+            `ACE may be left in place; resolve and run ` +
+            `\`srt-win acl recover\` to clear`,
+          { level: 'warn' },
+        )
       }
     }
-    const r = restoreWindowsAcl({
-      group,
-      sandboxUserSid: windowsFsSbUserSids?.sb,
-    })
-    if (r) {
-      for (const e of r.paths ?? []) {
-        if (!WINDOWS_ACL_PATH_OK.has(e.status)) {
-          const tail =
-            e.status === 'missing'
-              ? ' — file no longer exists; snapshot row kept for tracking'
-              : (e.movedTo ? ` (now at '${e.movedTo}')` : '') +
-                ' — stamp left in place; resolve and run ' +
-                '`srt-win acl recover` to clear'
-          logForDebugging(
-            `[Sandbox Windows] file-deny restore: '${e.path}' ` +
-              `${e.status}${tail}`,
-            { level: 'warn' },
-          )
-        }
-      }
-      for (const e of r.parents ?? []) {
-        if (!WINDOWS_ACL_PARENT_OK.has(e.status)) {
-          logForDebugging(
-            `[Sandbox Windows] file-deny restore: parent ` +
-              `'${e.path}' ${e.status}` +
-              (e.error ? `: ${e.error}` : ''),
-            { level: 'warn' },
-          )
-        }
-      }
+    for (const e of revokeWindowsAcl({ sandboxUserSid: sb }) ?? []) {
+      log('grant revoke', e)
+    }
+    for (const e of restoreWindowsAcl({ sandboxUserSid: sb }) ?? []) {
+      log('deny restore', e)
     }
   }
   windowsFsStampedSet = undefined
-  windowsFsStampedGroup = undefined
-  windowsFsSbUserSids = undefined
+  windowsFsSbUserSid = undefined
   windowsFsRawInputs = undefined
 
   // Clean up any leftover bwrap mount points. Force past the
