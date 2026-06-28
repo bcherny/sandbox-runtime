@@ -1354,7 +1354,9 @@ describe.if(isWindows)('Windows sandbox: file deny', () => {
     // eslint-disable-next-line @typescript-eslint/await-thenable -- bun:test types .rejects.toThrow() as void; the await is required at runtime
     await expect(
       SandboxManager.initialize(createFsTestConfig({ allowWrite: [scratch] })),
-    ).rejects.toThrow(/allowWrite is not supported on Windows/)
+    ).rejects.toThrow(
+      /allowWrite is not supported on Windows without windows.asSandboxUser/,
+    )
     await SandboxManager.reset()
   })
 
@@ -1698,5 +1700,97 @@ describe.if(isWindows && asSandboxUserEnabled)(
       // Exit-code only — see B/C convention: any non-zero is fenced.
       expect(r.status).not.toBe(0)
     }, 60_000)
+
+    // ── H5-H8: FS parity under asSandboxUser via SandboxManager ──
+    // The G-rows in smoke-exec.ps1 exercise the srt-win primitives
+    // directly; these check the SandboxManager.initialize() →
+    // grant + stamp → reset() → revoke + restore plumbing.
+    let hScratch: string
+    let hSecret: string
+    let hSibling: string
+
+    async function rexecSandboxed(cmd: string, fs: FsOverrides) {
+      await SandboxManager.initialize({
+        ...createFsTestConfig(fs),
+        windows: {
+          ...createFsTestConfig({}).windows,
+          asSandboxUser: true,
+        },
+      })
+      try {
+        const wrapped = SandboxManager.wrapWithSandboxArgv(cmd)
+        return await spawnAsync(wrapped.argv[0], wrapped.argv.slice(1), {
+          env: wrapped.env,
+          timeoutMs: 60_000,
+        })
+      } finally {
+        await SandboxManager.reset()
+      }
+    }
+
+    it('H5: allowWrite grants the working tree — child reads sibling', async () => {
+      hScratch = mkdtempSync(path.join(tmpdir(), 'srt-h-'))
+      hSecret = path.join(hScratch, 'secret.txt')
+      hSibling = path.join(hScratch, 'sibling.txt')
+      writeFileSync(hSecret, 'SECRET')
+      writeFileSync(hSibling, 'SIBLING')
+      const r = await rexecSandboxed(`type "${hSibling}"`, {
+        allowWrite: [hScratch],
+      })
+      if (r.status !== 0 || !r.stdout.includes('SIBLING')) {
+        throw new Error(
+          `H5: child read sibling under allowWrite tree failed — ` +
+            `exit=${r.status} stderr=${JSON.stringify(r.stderr)} ` +
+            `stdout=${JSON.stringify(r.stdout)}`,
+        )
+      }
+    }, 90_000)
+
+    it('H6: allowWrite + denyRead — secret denied, sibling readable', async () => {
+      const r = await rexecSandboxed(
+        `type "${hSecret}" & echo --SEP-- & type "${hSibling}"`,
+        { allowWrite: [hScratch], denyRead: [hSecret] },
+      )
+      if (r.stdout.includes('SECRET')) {
+        throw new Error(
+          `H6: child read the denyRead target under asSandboxUser — ` +
+            `stdout=${JSON.stringify(r.stdout)}`,
+        )
+      }
+      if (!r.stdout.includes('SIBLING')) {
+        throw new Error(
+          `H6: sibling unreadable post-stamp — ` +
+            `stdout=${JSON.stringify(r.stdout)} stderr=${JSON.stringify(r.stderr)}`,
+        )
+      }
+    }, 90_000)
+
+    it('H7: no allowWrite — child has no rights on real-user file', async () => {
+      const r = await rexecSandboxed(`type "${hSibling}"`, {})
+      if (r.status === 0 || r.stdout.includes('SIBLING')) {
+        throw new Error(
+          `H7: child read a real-user file with no grant — ` +
+            `exit=${r.status} stdout=${JSON.stringify(r.stdout)}`,
+        )
+      }
+    }, 90_000)
+
+    it('H8: reset() revokes the grant — sandbox-user ACE gone', async () => {
+      // After H5/H6/H7's reset() calls, the root's DACL must NOT
+      // carry an explicit ACE for the sandbox user.
+      const out = spawnSync('icacls', [hScratch], {
+        encoding: 'utf8',
+        timeout: 5_000,
+      })
+      if (out.stdout.includes(sbSid) || out.stdout.includes('srt-sandbox')) {
+        throw new Error(
+          `H8: srt-sandbox ACE still on '${hScratch}' after reset(): ` +
+            out.stdout,
+        )
+      }
+      rmSync(hScratch, { recursive: true, force: true })
+    }, 30_000)
   },
 )
+
+type FsOverrides = Partial<SandboxRuntimeConfig['filesystem']>
