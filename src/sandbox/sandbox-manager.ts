@@ -49,6 +49,7 @@ import type {
   SeccompConfig,
 } from './sandbox-config.js'
 import type {
+  AdmitHostCallback,
   SandboxAskCallback,
   CredentialRestrictionConfig,
   FsReadRestrictionConfig,
@@ -771,9 +772,19 @@ function deniedDomainReason(entry: string): string {
   return (own ? reasons[entry] : undefined) ?? 'host is on the deny list'
 }
 
+function deniedDomainMatching(
+  canonicalHost: string,
+  port: number,
+): string | undefined {
+  return config?.network.deniedDomains.find(entry =>
+    matchesDomainPatternWithPort(canonicalHost, port, entry),
+  )
+}
+
 async function filterNetworkRequest(
   port: number,
   host: string,
+  admitHost: AdmitHostCallback | undefined,
   sandboxAskCallback: SandboxAskCallback | undefined,
   encodedCommand?: string,
   explain?: (reason: string) => void,
@@ -808,14 +819,44 @@ async function filterNetworkRequest(
   const canonicalHost = canonicalizeHost(host) ?? host
 
   // Check denied domains first
-  for (const deniedDomain of config.network.deniedDomains) {
-    if (matchesDomainPatternWithPort(canonicalHost, port, deniedDomain)) {
-      logForDebugging(`Denied by config rule: ${host}:${port}`)
-      // The matched entry's own reason when the caller supplied one, so the
-      // model reads why this destination is off-limits (and the sanctioned
-      // alternative) instead of a generic deny; keyed by the exact entry.
-      return denied(deniedDomainReason(deniedDomain))
+  const deniedDomain = deniedDomainMatching(canonicalHost, port)
+  if (deniedDomain !== undefined) {
+    logForDebugging(`Denied by config rule: ${host}:${port}`)
+    // The matched entry's own reason when the caller supplied one, so the
+    // model reads why this destination is off-limits (and the sanctioned
+    // alternative) instead of a generic deny; keyed by the exact entry.
+    return denied(deniedDomainReason(deniedDomain))
+  }
+
+  // Before everything that can allow, so that no list lets a host past it.
+  let admitted = false
+  if (admitHost) {
+    // Held as unknown: a JavaScript caller is not bound by the declared type.
+    let answer: unknown
+    try {
+      answer = await admitHost({
+        host,
+        port,
+        commandId: encodedCommand
+          ? decodeSandboxedCommand(encodedCommand)
+          : undefined,
+      })
+    } catch (error) {
+      logForDebugging(`Error in admitHost: ${error}`, { level: 'error' })
+      return denied('permission prompt failed')
     }
+    if (answer !== true && answer !== undefined) {
+      logForDebugging(`Denied by admitHost: ${host}:${port}`)
+      return denied(denialReasonOf(answer) ?? 'host was not admitted')
+    }
+    // The wait can be long: reset() or a new deny can land in it.
+    if (!config) return denied('sandbox policy unavailable')
+    const deniedMeanwhile = deniedDomainMatching(canonicalHost, port)
+    if (deniedMeanwhile !== undefined) {
+      logForDebugging(`Denied by config rule: ${host}:${port}`)
+      return denied(deniedDomainReason(deniedMeanwhile))
+    }
+    admitted = answer === true
   }
 
   // Check allowed domains
@@ -827,10 +868,15 @@ async function filterNetworkRequest(
   }
 
   // strictAllowlist makes the configured allowlist deterministic enforcement:
-  // neither a per-command allow list nor the callback below can widen it.
+  // neither admitHost, a per-command allow list nor the ask callback can widen it.
   if (config.network.strictAllowlist) {
     logForDebugging(`No matching config rule, denying: ${host}:${port}`)
     return denied('host is not on the allow list')
+  }
+
+  if (admitted) {
+    logForDebugging(`Allowed by admitHost: ${host}:${port}`)
+    return true
   }
 
   // The allow list registered for the invocation the proxy username names.
@@ -1011,6 +1057,8 @@ async function startMuxProxyServer(
   sandboxAskCallback: SandboxAskCallback | undefined,
   portRange: readonly [number, number] | undefined,
 ): Promise<number> {
+  // Captured here, so that an updateConfig() that leaves it out cannot remove it.
+  const admitHost = config?.network.admitHost
   const injectCredentials = buildCredentialInjector()
   const injectBodyCredentials = buildBodyCredentialInjector()
   httpProxyServer = createHttpProxyServer({
@@ -1018,6 +1066,7 @@ async function startMuxProxyServer(
       filterNetworkRequest(
         port,
         host,
+        admitHost,
         sandboxAskCallback,
         encodedCommand,
         explain,
@@ -1067,7 +1116,13 @@ async function startMuxProxyServer(
 
   socksProxyServer = createSocksProxyServer({
     filter: (port, host, encodedCommand) =>
-      filterNetworkRequest(port, host, sandboxAskCallback, encodedCommand),
+      filterNetworkRequest(
+        port,
+        host,
+        admitHost,
+        sandboxAskCallback,
+        encodedCommand,
+      ),
     getMitmSocketPath,
     parentProxy,
     lookupFor: directLookup,
@@ -3538,11 +3593,12 @@ function updateConfig(newConfig: SandboxRuntimeConfig): void {
   // previous config fully in effect.
   const nextGuard = createResolvedAddressGuard(newConfig.network)
   // Deep clone the config to avoid mutations. structuredClone cannot clone
-  // functions, so pull filterRequest out, clone the rest, and put it back —
+  // functions, so pull the callbacks out, clone the rest, and put them back —
   // a function reference is immutable in the sense that matters here.
-  const { filterRequest, ...rest } = newConfig.network
+  const { filterRequest, admitHost, ...rest } = newConfig.network
   config = structuredClone({ ...newConfig, network: rest })
   config.network.filterRequest = filterRequest
+  config.network.admitHost = admitHost
   configInstalls++
   resolvedAddressGuard = nextGuard
   // Re-resolve parent proxy so hot-reload picks up changes. Note: the proxy

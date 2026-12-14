@@ -4,6 +4,7 @@
  */
 
 import type { FilterRequestCallback } from './request-filter.js'
+import type { AdmitHostCallback } from './sandbox-schemas.js'
 
 import { isAbsolute, posix as posixPath, win32 as win32Path } from 'node:path'
 // The 'zod/v3' subpath, not bare 'zod': it exists from zod 3.25 on and is the
@@ -778,6 +779,18 @@ export const NetworkConfigSchema = z.object({
   mitmProxy: MitmProxyConfigSchema.optional().describe(
     'Optional MITM proxy configuration. Routes matching domains through an upstream proxy via Unix socket while SRT still handles allow/deny filtering.',
   ),
+  admitHost: z
+    .custom<AdmitHostCallback>(v => typeof v === 'function', {
+      message: 'admitHost must be a function',
+    })
+    .optional()
+    .describe(
+      'Per-connection callback, awaited after deniedDomains and before ' +
+        'anything that can allow. Resolves to true (allow, except under ' +
+        'strictAllowlist), undefined (the lists decide) or {allow: false, ' +
+        'reason}. Any other answer, and a throw, denies. Read when the proxy ' +
+        'starts; updateConfig does not change it.',
+    ),
   filterRequest: z
     .custom<FilterRequestCallback>(v => typeof v === 'function', {
       message: 'filterRequest must be a function',

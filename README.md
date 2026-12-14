@@ -371,16 +371,37 @@ Entries use the grammar and the matcher of `network.allowedDomains` and get the 
 The order of evaluation for a connection is:
 
 1. a `network.deniedDomains` match denies;
-2. a `network.allowedDomains` match allows;
-3. `network.strictAllowlist` denies;
-4. a match in the list registered for the id the connection presents allows;
-5. the ask callback decides if there is one, and otherwise the connection is denied.
+2. `network.admitHost`, when set, allows, denies or has no opinion;
+3. a `network.allowedDomains` match allows;
+4. `network.strictAllowlist` denies;
+5. a match in the list registered for the id the connection presents allows;
+6. the ask callback decides if there is one, and otherwise the connection is denied.
 
 So a per-command entry never overrides a configured `deniedDomains` entry, and is ignored entirely under `strictAllowlist`. It never enters `network.*` either: `getConfig()` and `getNetworkRestrictionConfig()` do not show it, and the default `injectHosts` scope of a masked credential, which is `network.allowedDomains`, does not grow. A host allowed this way still goes through the resolved-address check when it is dialed, and an IP literal in a per-command list adds no exemption there.
 
 What the id has to be, and what this feature is not: the proxy learns which invocation a connection belongs to from the proxy username, and the username is presented by the client inside the sandbox. The id is therefore the **only** thing binding a connection to an allow list. It **must** be unguessable: at least 128 bits of randomness, never a counter, a timestamp or anything derived from the command. A sandboxed process that presents another live invocation's id gets that invocation's allows, so this is attribution, not a boundary between concurrent commands of one session. Register just before spawning the wrapped command, and unregister when the child exits or never started: a registration that outlives its command widens the window in which its id is worth presenting. As with every attribution key, only the first 100 characters of an id take part. Keep ids ASCII: a list under a non-ASCII id whose encoded form does not fit in the proxy username (255 bytes) registers and never applies.
 
 No list applies while `network.httpProxyPort` names an external proxy: the wrap gives that proxy no username, so no connection carries an id. `registerCommandNetworkLists` still succeeds (and says so in one line under `SRT_DEBUG`), and every connection is decided as if no list existed.
+
+**Deciding every host at connection time (`network.admitHost`).** The ask callback never sees a host that a list allows. An embedder whose lists come from several sources, some less trusted than others, can set `network.admitHost` to see every connection first: CONNECT, plain HTTP and SOCKS. The connection waits for the answer, so the callback can ask a person or a policy service.
+
+```typescript
+network: {
+  allowedDomains,
+  deniedDomains,
+  admitHost: async ({ host, port, commandId }) => {
+    if (isOnTrustedList(host)) return undefined // the lists decide
+    if (await userApproves(host, port)) return true
+    return { allow: false, reason: `${host} was not approved` }
+  },
+}
+```
+
+- `undefined` - no opinion: evaluation goes on with `allowedDomains`.
+- `true` - allow the connection. Under `strictAllowlist` it counts as `undefined`.
+- `{ allow: false, reason }` - deny it, with the reason handled as the ask callback's is. Any other answer denies too, and so does a throw.
+
+`deniedDomains` is checked before the call and again after it, so an entry added during the wait holds. An allowed connection still goes through `filterRequest`, `refuseOpaqueTunnels` and the resolved-address check. `commandId` is the id the connection presents, or `undefined`: attribution, as above, not proof. The callback is read when the proxy starts; `updateConfig` neither changes nor removes it. It is not asked about connections to an external proxy (`httpProxyPort`, `socksProxyPort`). A release without this option ignores it.
 
 #### Available exports
 

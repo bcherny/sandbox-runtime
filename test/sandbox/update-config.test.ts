@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach, beforeEach, spyOn } from 'bun:test'
 import {
   SandboxManager,
   SandboxRuntimeConfigSchema,
+  type AdmitHostCallback,
   type SandboxAskCallback,
   type SandboxRuntimeConfig,
 } from '../../src/index.js'
@@ -1309,6 +1310,198 @@ describe('ask callback answers', () => {
         process.env.SRT_DEBUG = before
       }
     }
+  })
+})
+
+describe('network.admitHost', () => {
+  let loopback: { server: Server; target: string }
+
+  async function start(
+    network: Partial<SandboxRuntimeConfig['network']>,
+    callback?: SandboxAskCallback,
+  ): Promise<number> {
+    await SandboxManager.initialize(
+      {
+        network: { allowedDomains: [], deniedDomains: [], ...network },
+        filesystem: NO_FILESYSTEM_RULES,
+      },
+      callback,
+    )
+    SandboxManager.getSandboxViolationStore().clear()
+    return SandboxManager.getProxyPort()!
+  }
+
+  const deniedBecause = (reason: string): string[] => [
+    `deny network-outbound ${loopback.target} (${reason})`,
+  ]
+  const refuse: AdmitHostCallback = async () => ({ allow: false, reason: 'no' })
+
+  beforeEach(async () => {
+    await SandboxManager.reset()
+    loopback = await listenOnLoopback()
+  })
+
+  afterEach(async () => {
+    await SandboxManager.reset()
+    loopback.server.close()
+  })
+
+  it('allows a host no list names, without the ask callback', async () => {
+    let asked = 0
+    const port = await start({ admitHost: async () => true }, async () => {
+      asked++
+      return false
+    })
+    expect(await connectAs(port, loopback.target, 'srt')).toBe(200)
+    expect(await socksConnectAs(port, loopback.target, 'srt')).toBe(0)
+    expect(asked).toBe(0)
+  })
+
+  it('denies a host that allowedDomains and a per-command list allow', async () => {
+    const port = await start({
+      allowedDomains: [loopback.target],
+      admitHost: refuse,
+    })
+    const id = randomCommandId()
+    SandboxManager.registerCommandNetworkLists(id, {
+      allowedDomains: [loopback.target],
+    })
+    expect(await connectAs(port, loopback.target, usernameFor(id))).toBe(403)
+    expect(violationLines()).toEqual(deniedBecause('no'))
+    expect(await socksConnectAs(port, loopback.target, usernameFor(id))).toBe(2)
+  })
+
+  it('is asked about plain HTTP', async () => {
+    const port = await start({
+      allowedDomains: [loopback.target],
+      admitHost: refuse,
+    })
+    const token = SandboxManager.getProxyAuthToken()
+    const socket = connect(port, '127.0.0.1')
+    socket.write(
+      `GET http://${loopback.target}/ HTTP/1.1\r\nHost: ${loopback.target}\r\n` +
+        `Proxy-Authorization: Basic ${Buffer.from(`srt:${token}`).toString('base64')}\r\n\r\n`,
+    )
+    const reply = await new Promise<Buffer>(resolve =>
+      socket.once('data', resolve),
+    )
+    socket.destroy()
+    expect(reply.toString()).toStartWith('HTTP/1.1 403')
+    expect(violationLines()).toEqual(deniedBecause('no'))
+  })
+
+  it('leaves the decision to the lists and the ask callback on undefined', async () => {
+    const answers = [true, false]
+    const port = await start(
+      { admitHost: async () => undefined },
+      async () => answers.shift()!,
+    )
+    expect(await connectAs(port, loopback.target, 'srt')).toBe(200)
+    expect(await connectAs(port, loopback.target, 'srt')).toBe(403)
+    expect(violationLines()).toEqual(deniedBecause('user denied'))
+  })
+
+  it('is handed the host, the port and the id the connection presents', async () => {
+    const seen: Parameters<AdmitHostCallback>[0][] = []
+    const port = await start({
+      admitHost: async params => {
+        seen.push(params)
+        return true
+      },
+    })
+    const id = randomCommandId()
+    await connectAs(port, loopback.target, usernameFor(id))
+    await connectAs(port, loopback.target, 'srt')
+    const target = {
+      host: '127.0.0.1',
+      port: Number(loopback.target.split(':')[1]),
+    }
+    expect(seen).toEqual([
+      { ...target, commandId: id },
+      { ...target, commandId: undefined },
+    ])
+  })
+
+  it('is not asked about a deniedDomains match', async () => {
+    let asked = 0
+    const port = await start({
+      deniedDomains: [loopback.target],
+      admitHost: async () => {
+        asked++
+        return true
+      },
+    })
+    expect(await connectAs(port, loopback.target, 'srt')).toBe(403)
+    expect(asked).toBe(0)
+  })
+
+  it('honors a deny that lands while it waits', async () => {
+    const port = await start({
+      admitHost: async () => {
+        SandboxManager.updateConfig({
+          network: { allowedDomains: [], deniedDomains: [loopback.target] },
+          filesystem: NO_FILESYSTEM_RULES,
+        })
+        return true
+      },
+    })
+    expect(await connectAs(port, loopback.target, 'srt')).toBe(403)
+    expect(violationLines()).toEqual(deniedBecause('host is on the deny list'))
+  })
+
+  it('cannot widen strictAllowlist', async () => {
+    const port = await start({
+      strictAllowlist: true,
+      admitHost: async () => true,
+    })
+    expect(await connectAs(port, loopback.target, 'srt')).toBe(403)
+    expect(violationLines()).toEqual(
+      deniedBecause('host is not on the allow list'),
+    )
+  })
+
+  it.each<unknown>([false, null, 1, 'yes', {}, { allow: true, reason: 'ok' }])(
+    'denies on the answer %p',
+    async answer => {
+      const port = await start({
+        allowedDomains: [loopback.target],
+        admitHost: (async () => answer) as AdmitHostCallback,
+      })
+      expect(await connectAs(port, loopback.target, 'srt')).toBe(403)
+      expect(violationLines()).toEqual(deniedBecause('host was not admitted'))
+    },
+  )
+
+  it('denies when it throws', async () => {
+    const port = await start({
+      allowedDomains: [loopback.target],
+      admitHost: async () => {
+        throw new Error('boom')
+      },
+    })
+    expect(await connectAs(port, loopback.target, 'srt')).toBe(403)
+    expect(violationLines()).toEqual(deniedBecause('permission prompt failed'))
+  })
+
+  it('outlives an updateConfig, with it or without it', async () => {
+    const network = { allowedDomains: [loopback.target], deniedDomains: [] }
+    const port = await start({ ...network, admitHost: refuse })
+    SandboxManager.updateConfig({
+      network: { ...network, admitHost: refuse },
+      filesystem: NO_FILESYSTEM_RULES,
+    })
+    expect(await connectAs(port, loopback.target, 'srt')).toBe(403)
+    SandboxManager.updateConfig({ network, filesystem: NO_FILESYSTEM_RULES })
+    expect(await connectAs(port, loopback.target, 'srt')).toBe(403)
+  })
+
+  it('has to be a function', () => {
+    expect(
+      SandboxRuntimeConfigSchema.safeParse({
+        network: { allowedDomains: [], deniedDomains: [], admitHost: true },
+        filesystem: NO_FILESYSTEM_RULES,
+      }).success,
+    ).toBe(false)
   })
 })
 

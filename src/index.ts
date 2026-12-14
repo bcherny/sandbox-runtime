@@ -34,6 +34,7 @@ export {
 
 // Schema types and utilities
 export type {
+  AdmitHostCallback,
   SandboxAskCallback,
   FsReadRestrictionConfig,
   FsWriteRestrictionConfig,

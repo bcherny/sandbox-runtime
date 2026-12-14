@@ -115,7 +115,8 @@ export interface CredentialRestrictionConfig {
  * Note: Empty `allowedHosts` means no host matches an allow rule (unlike
  * read's empty denyOnly). Whether an unmatched host is denied outright
  * depends on what else may decide it: deniedHosts are checked first and deny
- * unconditionally; a host matching neither list is denied under
+ * unconditionally; `network.admitHost`, when set, is asked next and may allow
+ * or deny; a host matching neither list is denied under
  * `network.strictAllowlist`, else allowed by a matching per-command list
  * (`SandboxManager.registerCommandNetworkLists`), else falls through to the
  * registered SandboxAskCallback when one exists, and is denied when
@@ -158,3 +159,19 @@ export type NetworkHostPattern = {
 export type SandboxAskCallback = (
   params: NetworkHostPattern,
 ) => Promise<boolean | { allow: false; reason: string }>
+
+/**
+ * Asked about every connection that `deniedDomains` did not deny, before any
+ * list can allow it. The connection waits for the answer.
+ *
+ * - `undefined`: no opinion, the lists and the ask callback decide.
+ * - `true`: allow. Under `strictAllowlist` it counts as `undefined`.
+ * - `{ allow: false, reason }`: deny, as in {@link SandboxAskCallback}. So
+ *   does any other answer, and a throw.
+ *
+ * `commandId` comes from the proxy username, which the sandboxed client
+ * presents: see `SandboxManager.registerCommandNetworkLists`.
+ */
+export type AdmitHostCallback = (
+  params: NetworkHostPattern & { commandId: string | undefined },
+) => Promise<true | undefined | { allow: false; reason: string }>
